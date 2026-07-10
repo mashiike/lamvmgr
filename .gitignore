@@ -39,3 +39,7 @@ go.work.sum
 # GoReleaser
 /dist/
 /lamvmgr
+
+# Claude Code runtime artifacts (.claude/rules/ is committed)
+.claude/worktrees/
+.claude/scheduled_tasks.lock
