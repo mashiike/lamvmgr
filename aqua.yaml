@@ -8,7 +8,10 @@
 #   supported_envs:
 #   - all
 registries:
-- type: standard
-  ref: v4.531.0 # renovate: depName=aquaproj/aqua-registry
+  - type: standard
+    ref: v4.531.0 # renovate: depName=aquaproj/aqua-registry
 packages:
-- name: kayac/lamvms@v0.2.0
+  - name: kayac/lamvms@v0.3.0
+  - name: fujiwara/lambroll@v1.5.0
+  - name: go-task/task@v3.52.0
+  - name: hashicorp/terraform@v1.9.8

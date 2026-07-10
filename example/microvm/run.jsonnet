@@ -1,3 +1,4 @@
+local caller_identity = std.native('caller_identity');
 {
   IngressNetworkConnectors: [
     'arn:aws:lambda:ap-northeast-1:aws:network-connector:aws-network-connector:HTTP_INGRESS',
@@ -6,9 +7,10 @@
   EgressNetworkConnectors: [
     'arn:aws:lambda:ap-northeast-1:aws:network-connector:aws-network-connector:INTERNET_EGRESS',
   ],
+  ExecutionRoleArn: 'arn:aws:iam::' + caller_identity().Account + ':role/AWSLambdaBasicExecutionRole',
   IdlePolicy: {
-    AutoResumeEnabled: true,
-    MaxIdleDurationSeconds: 900,
-    SuspendedDurationSeconds: 300,
+    AutoResumeEnabled: false,
+    MaxIdleDurationSeconds: 60,
+    SuspendedDurationSeconds: 1,
   },
 }

@@ -5,5 +5,5 @@ RUN dnf install -y nodejs && dnf clean all
 WORKDIR /app
 COPY app.js .
 
-EXPOSE 8080
+EXPOSE 8080 9000
 CMD ["node", "app.js"]

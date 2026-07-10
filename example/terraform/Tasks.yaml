@@ -1,0 +1,31 @@
+version: "3"
+
+tasks:
+  init:
+    desc: Initialize terraform, wiring the S3 backend from TFSTATE_URL (s3://bucket/key)
+    vars:
+      BUCKET:
+        sh: |
+          : "${TFSTATE_URL:?TFSTATE_URL must be set to s3://bucket/key}"
+          echo "${TFSTATE_URL#s3://}" | cut -d/ -f1
+      KEY:
+        sh: |
+          : "${TFSTATE_URL:?TFSTATE_URL must be set to s3://bucket/key}"
+          echo "${TFSTATE_URL#s3://}" | cut -d/ -f2-
+    cmds:
+      - aqua exec -- terraform init -backend-config="bucket={{.BUCKET}}" -backend-config="key={{.KEY}}"
+
+  fmt:
+    desc: Format terraform files
+    cmds:
+      - aqua exec -- terraform fmt
+
+  plan:
+    desc: Show the terraform plan
+    cmds:
+      - aqua exec -- terraform plan
+
+  apply:
+    desc: Apply the terraform plan
+    cmds:
+      - aqua exec -- terraform apply
