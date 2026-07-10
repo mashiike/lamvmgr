@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/alecthomas/kong v1.15.0
-	github.com/aws/aws-lambda-go v1.48.0
+	github.com/aws/aws-lambda-go v1.54.0
 	github.com/aws/aws-sdk-go-v2 v1.42.1
 	github.com/aws/aws-sdk-go-v2/config v1.32.27
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.26
@@ -17,7 +17,6 @@ require (
 	github.com/guregu/dynamo/v2 v2.6.0
 	github.com/oklog/ulid/v2 v2.1.1
 	go.uber.org/mock v0.6.0
-	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
