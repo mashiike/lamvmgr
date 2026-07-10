@@ -126,22 +126,33 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		kong.BindTo(ctx, (*context.Context)(nil)),
 	)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
+		return reportFatal(stderr, err)
 	}
 	logger, err := newLogger(cli, stderr)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
+		return reportFatal(stderr, err)
 	}
 	slog.SetDefault(logger)
 	slog.Debug("parsed CLI arguments", "args", args, "cli", cli)
 
 	if err := kctx.Run(); err != nil {
-		fmt.Fprintln(stderr, err)
+		slog.Error(err.Error())
 		return 1
 	}
 	return 0
+}
+
+// reportFatal logs err to stderr and returns the exit code Run should
+// return for a fatal CLI error.
+//
+// It reports via slog rather than fmt.Fprintln because no configured
+// logger exists yet at the call sites that use it (parseCLI/newLogger
+// failures precede slog.SetDefault in Run) — slog.Handler.Handle write
+// failures are, by design of the log/slog package, best-effort and not
+// surfaced as an error to the caller.
+func reportFatal(stderr io.Writer, err error) int {
+	slog.New(slog.NewTextHandler(stderr, nil)).Error(err.Error())
+	return 1
 }
 
 // newLogger builds the default logger from cli's flags, writing to w.

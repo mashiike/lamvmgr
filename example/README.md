@@ -5,7 +5,7 @@ lamvmgrをAWS Lambda上で動かす一連の動作確認環境。
 - `microvm/` — lamvmgrの管理対象になるダミーMicroVM(`kayac/lamvms`でデプロイ)。詳細は`microvm/README.md`参照
 - `lamvmgr/` — lamvmgr本体をAWS Lambda(`provided.al2023`カスタムランタイム)にデプロイする定義(`lambroll`)。Function URL(認証なし)も一緒にデプロイする
 - `terraform/` — lamvmgr Lambda関数の実行ロールと、EventBridge SchedulerがlamvmgrのLambda関数を呼び出すためのロールを作成するTerraformコード
-- `aqua.yaml` — このexample全体で使うCLIツール(`kayac/lamvms`, `fujiwara/lambroll`, `go-task/task`, `hashicorp/terraform`)のバージョン管理
+- `../aqua.yaml`(リポジトリトップレベル) — このexample全体で使うCLIツール(`kayac/lamvms`, `fujiwara/lambroll`, `go-task/task`, `hashicorp/terraform`)のバージョン管理
 - `Taskfile.yaml` — `microvm/`・`lamvmgr/`・`terraform/`それぞれの`Tasks.yaml`を[includes](https://taskfile.dev/usage/#including-other-taskfiles)で束ねるだけのルート。実際のタスクは各ディレクトリの`Tasks.yaml`にある。サブディレクトリ側は`Taskfile.yaml`だとgo-taskのデフォルト探索対象になり、そのディレクトリで直接`task`を叩いたときに誤ってrootを経由せず単独実行されてしまうため、あえて非標準の`Tasks.yaml`という名前にしている
 
 タスクは`<ディレクトリ名>:<タスク名>`で呼ぶ(例: `task lamvmgr:build`)。

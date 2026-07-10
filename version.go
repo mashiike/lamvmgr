@@ -1,4 +1,4 @@
 package lamvmgr
 
-// Version is lamvmgr's build version, overridden at build time via ldflags.
+// Version is lamvmgr's build version, rewritten by tagpr on release.
 var Version = "v0.0.0"
