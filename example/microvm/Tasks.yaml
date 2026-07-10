@@ -1,0 +1,7 @@
+version: "3"
+
+tasks:
+  deploy:
+    desc: Deploy the dummy MicroVM image via lamvms (requires S3_BUCKET env var)
+    cmds:
+      - aqua exec -- lamvms deploy --microvm microvm.jsonnet --keep-versions 5
