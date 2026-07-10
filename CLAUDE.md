@@ -21,7 +21,7 @@ git commit する必要はない
 - **per-image設定はAWSリソースタグから読む。** `LifecycleConfig`(CLIフラグ由来のデフォルト値)を各MicroVM imageのAWSタグで上書きする(`config.go`の`ApplyTags`)
 - **`ApplyTags`のタグ↔フィールド対応はreflectionベースで実装する。** フィールド数が少ない(2026-07-08時点で7)ため「過剰工学では」という指摘をレビューで受けたが却下済み。理由: `LifecycleConfig`はこのアプリで最も変更頻度が高い箇所であり、直接if文方式だと「フィールド追加時にタグ対応を書き忘れる」という構造的なバグを招きやすい。`lamvmgrtag`構造体タグをフィールド定義と同じ行に書く現方式を維持する
 - **DynamoDB Table 1つを必須依存とする(fail-hard)。** probeの有無で依存が変わる条件分岐は作らない。テーブルは起動時に自動作成(`--no-auto-ensure`でIaC管理に切替可、その場合も存在検証は行う)。同じ`--auto-ensure`/`--no-auto-ensure`は、Lambda実行時はEventBridge Schedulerのschedule groupのensure/検証も対象にする(ローカル実行はEventBridgeを使わないため対象外)
-- **`LifecycleConfig.Trigger`(2026-07-08決定)。** `none`/`http`のstring enum(将来`sqs`等を追加できる余地を残す設計)。デフォルトは`none`で、`http`を明示した imageだけが`ServeHTTP`から到達可能になる(タグ検知直後・`resolveStrategy`/`acquireMicrovm`より前の早期404)。無効な値(タグのtypo等)は`resolveStrategy`の無効値フォールバック(`pool`側)とは非対称に、安全側の`none`にフォールバックするfail-closed設計。既存のSUSPENDED/RUNNINGなMicroVM自体は変化させない — あくまで「今来たHTTPリクエストを処理するか」の判定であり、probe等の他のライフサイクル管理には影響しない
+- **`LifecycleConfig.Trigger`(2026-07-08決定)。** `none`/`http`のstring enum(将来`sqs`等を追加できる余地を残す設計)。デフォルトは`none`で、`http`を明示した imageだけが`ServeHTTP`から到達可能になる(config確定直後・`acquireMicrovm`より前の早期404)。無効な値(タグのtypo等)は`resolveMaxConcurrency`の寛容なデフォルトへのフォールバックとは非対称に、安全側の`none`にフォールバックするfail-closed設計(`resolveTrigger`)。既存のSUSPENDED/RUNNINGなMicroVM自体は変化させない — あくまで「今来たHTTPリクエストを処理するか」の判定であり、probe等の他のライフサイクル管理には影響しない
 - **probeスケジュール(EventBridge Schedule)はMicroVMがsuspend/terminateされた時点で必ずDELETEする(DISABLEでの温存はしない)。** 理由: DISABLEされたスケジュールは二度と発火せず、ネイティブterminateを検知してDELETEする経路が失われ孤児スケジュールが残るバグがあった。DISABLE→再有効化という最適化は、API呼び出し回数の実測(DISABLE方式4回 vs DELETE方式3回)で優位性が無いことが判明したため廃止(2026-07-08決定)
 
 ## 決定済みのライフサイクル方針(2026-07-07)
