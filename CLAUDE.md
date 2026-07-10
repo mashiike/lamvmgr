@@ -35,3 +35,8 @@ git commit する必要はない
 ## 未確定・要確認
 
 コード中に`仮:`とマークした箇所がある(`lamvmgr.go`の`Listen`/`Prefix`フラグ名)。
+
+## PR / コミット規約
+
+- **PR タイトルは英語のみ。** Description は英語を先に書き、続けて日本語訳を添える(`.github/PULL_REQUEST_TEMPLATE.md` の規約に従う)。
+- **コミットメッセージは Conventional Commits 形式で英語を先に、続けて日本語。** 本文末尾に `Co-Authored-By:` トレーラーを付与する。
