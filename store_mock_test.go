@@ -97,6 +97,21 @@ func (mr *MockvmLedgerMockRecorder) ClaimIdleForSuspend(ctx, imageArn, microvmID
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimIdleForSuspend", reflect.TypeOf((*MockvmLedger)(nil).ClaimIdleForSuspend), ctx, imageArn, microvmID, expectedVersion, expiresAt)
 }
 
+// ClaimTick mocks base method.
+func (m *MockvmLedger) ClaimTick(ctx context.Context, ownerID string, now time.Time, ttl time.Duration) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ClaimTick", ctx, ownerID, now, ttl)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ClaimTick indicates an expected call of ClaimTick.
+func (mr *MockvmLedgerMockRecorder) ClaimTick(ctx, ownerID, now, ttl any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimTick", reflect.TypeOf((*MockvmLedger)(nil).ClaimTick), ctx, ownerID, now, ttl)
+}
+
 // Delete mocks base method.
 func (m *MockvmLedger) Delete(ctx context.Context, imageArn, microvmID string) error {
 	m.ctrl.T.Helper()
@@ -168,6 +183,21 @@ func (m *MockvmLedger) Restore(ctx context.Context, rec vmRecord) error {
 func (mr *MockvmLedgerMockRecorder) Restore(ctx, rec any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Restore", reflect.TypeOf((*MockvmLedger)(nil).Restore), ctx, rec)
+}
+
+// ScanAll mocks base method.
+func (m *MockvmLedger) ScanAll(ctx context.Context) ([]vmRecord, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ScanAll", ctx)
+	ret0, _ := ret[0].([]vmRecord)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ScanAll indicates an expected call of ScanAll.
+func (mr *MockvmLedgerMockRecorder) ScanAll(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ScanAll", reflect.TypeOf((*MockvmLedger)(nil).ScanAll), ctx)
 }
 
 // SetState mocks base method.

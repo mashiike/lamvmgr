@@ -444,6 +444,148 @@ func TestDynamoVMLedger_List(t *testing.T) {
 	})
 }
 
+func TestDynamoVMLedger_ScanAll(t *testing.T) {
+	t.Parallel()
+
+	t.Run("returns every image's records in a single scan", func(t *testing.T) {
+		t.Parallel()
+		ledger, imageArn, _ := newTestDynamoVMLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		const otherImageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image/other"
+		if err := ledger.Register(ctx, imageArn, "vm-1", now); err != nil {
+			t.Fatalf("register vm-1: %v", err)
+		}
+		if err := ledger.Register(ctx, otherImageArn, "vm-2", now); err != nil {
+			t.Fatalf("register vm-2: %v", err)
+		}
+
+		recs, err := ledger.ScanAll(ctx)
+		if err != nil {
+			t.Fatalf("scan all: %v", err)
+		}
+		got := make(map[string]string, len(recs))
+		for _, rec := range recs {
+			got[rec.microvmID()] = rec.imageArn()
+		}
+		want := map[string]string{"vm-1": imageArn, "vm-2": otherImageArn}
+		if len(got) != len(want) {
+			t.Fatalf("got %d records, want %d: %v", len(got), len(want), got)
+		}
+		for id, wantArn := range want {
+			if got[id] != wantArn {
+				t.Errorf("record %s imageArn = %q, want %q", id, got[id], wantArn)
+			}
+		}
+	})
+
+	t.Run("empty when the table has no vm records", func(t *testing.T) {
+		t.Parallel()
+		ledger, _, _ := newTestDynamoVMLedger(t)
+
+		recs, err := ledger.ScanAll(context.Background())
+		if err != nil {
+			t.Fatalf("scan all: %v", err)
+		}
+		if len(recs) != 0 {
+			t.Errorf("len(recs) = %d, want 0", len(recs))
+		}
+	})
+
+	t.Run("excludes the TICK#ALL lease item", func(t *testing.T) {
+		t.Parallel()
+		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
+		ctx := context.Background()
+
+		if err := ledger.Register(ctx, imageArn, microvmID, time.Now().UTC()); err != nil {
+			t.Fatalf("register: %v", err)
+		}
+		if _, err := ledger.ClaimTick(ctx, "owner-1", time.Now(), time.Minute); err != nil {
+			t.Fatalf("claim tick: %v", err)
+		}
+
+		recs, err := ledger.ScanAll(ctx)
+		if err != nil {
+			t.Fatalf("scan all: %v", err)
+		}
+		if len(recs) != 1 {
+			t.Fatalf("len(recs) = %d, want 1 (the lease item must not appear): %v", len(recs), recs)
+		}
+	})
+}
+
+func TestDynamoVMLedger_ClaimTick(t *testing.T) {
+	t.Parallel()
+
+	t.Run("first claim on an unclaimed lease succeeds", func(t *testing.T) {
+		t.Parallel()
+		ledger, _, _ := newTestDynamoVMLedger(t)
+
+		won, err := ledger.ClaimTick(context.Background(), "owner-1", time.Now(), time.Minute)
+		if err != nil {
+			t.Fatalf("claim tick: %v", err)
+		}
+		if !won {
+			t.Error("won = false, want true")
+		}
+	})
+
+	t.Run("same owner renews before the lease expires (regression: must not require expiry to reclaim)", func(t *testing.T) {
+		t.Parallel()
+		ledger, _, _ := newTestDynamoVMLedger(t)
+		ctx := context.Background()
+		now := time.Now()
+
+		if _, err := ledger.ClaimTick(ctx, "owner-1", now, time.Minute); err != nil {
+			t.Fatalf("first claim: %v", err)
+		}
+		won, err := ledger.ClaimTick(ctx, "owner-1", now.Add(time.Second), time.Minute)
+		if err != nil {
+			t.Fatalf("renewal claim: %v", err)
+		}
+		if !won {
+			t.Error("won = false, want true (same owner must be able to renew before expiry)")
+		}
+	})
+
+	t.Run("a different owner cannot claim while the lease is still live", func(t *testing.T) {
+		t.Parallel()
+		ledger, _, _ := newTestDynamoVMLedger(t)
+		ctx := context.Background()
+		now := time.Now()
+
+		if _, err := ledger.ClaimTick(ctx, "owner-1", now, time.Minute); err != nil {
+			t.Fatalf("owner-1 claim: %v", err)
+		}
+		won, err := ledger.ClaimTick(ctx, "owner-2", now.Add(time.Second), time.Minute)
+		if err != nil {
+			t.Fatalf("owner-2 claim: %v", err)
+		}
+		if won {
+			t.Error("won = true, want false (a live lease held by another owner must not be claimable)")
+		}
+	})
+
+	t.Run("a different owner can claim after the lease expires (failover)", func(t *testing.T) {
+		t.Parallel()
+		ledger, _, _ := newTestDynamoVMLedger(t)
+		ctx := context.Background()
+		now := time.Now()
+
+		if _, err := ledger.ClaimTick(ctx, "owner-1", now, time.Second); err != nil {
+			t.Fatalf("owner-1 claim: %v", err)
+		}
+		won, err := ledger.ClaimTick(ctx, "owner-2", now.Add(time.Hour), time.Minute)
+		if err != nil {
+			t.Fatalf("owner-2 claim: %v", err)
+		}
+		if !won {
+			t.Error("won = false, want true (an expired lease must be claimable by a different owner)")
+		}
+	})
+}
+
 func TestDynamoVMLedger_AcquireIdle(t *testing.T) {
 	t.Parallel()
 

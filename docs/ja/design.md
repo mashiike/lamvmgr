@@ -97,7 +97,7 @@ in-flight 数は、かつて別立てだった「同時実行リース」item �
 
 idle になりうる MicroVM(`idle-timeout > 0`)に対し、lamvmgr は Producer/Consumer に分割された周期 tick を駆動します:
 
-- **Producer — `probeScheduler`。** Lambda では `eventBridgeProbeScheduler` が MicroVM ごとに 1 つの EventBridge Schedule を作成し、稼働中の Lambda を invoke する。その invocation は lamvmgr 自身の内部 API(`/internal/probe`)へのリクエストとして解釈され、プロセスごとのトークン(`X-Lamvmgr-Internal-Token`)で認証される。Lambda 外では `localProbeScheduler` が goroutine + `time.Ticker` を使う。schedule は MicroVM が Active に到達した後に作成され(tick が provisioning→active 遷移と競合しないように)、MicroVM が running-idle の世界を離れる(terminate または suspend)ときに削除される。
+- **Producer — `probeScheduler`。** Lambda では `eventBridgeProbeScheduler` が MicroVM ごとに 1 つの EventBridge Schedule を作成し、稼働中の Lambda を invoke する。その invocation は lamvmgr 自身の内部 API(`/internal/probe`)へのリクエストとして解釈され、プロセスごとのトークン(`X-Lamvmgr-Internal-Token`)で認証される。schedule は MicroVM が Active に到達した後に作成され(tick が provisioning→active 遷移と競合しないように)、MicroVM が running-idle の世界を離れる(terminate または suspend)ときに削除される。Lambda 外(ローカル開発、および将来の ECS Fargate + ALB 常駐運用)では `reconcileScheduler` が per-VM の tick 所有権そのものを持たない: 1 プロセスにつき 1 本の anti-entropy ループが `--probe-interval` ごとに台帳全体を Scan し、見つけたレコードすべてに対して `runProbeTick` を回す(Kubernetes controller と同型の reconcile)。「そのプロセスが起動した MicroVM だけを tick する」というモデルを避けているため、tick を持っていたタスクがデプロイ/スケールインで死んでも孤児化しない — 次に立ち上がったどのプロセスも次のラウンドで全レコードを拾う。複数プロセスが同時に立ち上がっていても、各ラウンドは同じテーブル上の `TICK#ALL` リース item を条件付き書き込みで奪い合い、勝者だけが Scan+reconcile を実行する(敗者はそのラウンドをスキップ)。重複 tick 自体は `probeScheduler` の `Start`/`Stop` を no-op にするだけで害がない — 正しさは常に `runProbeTick` 側の claim-before-act(`TransitionState`/`ClaimForTermination`/`ClaimIdleForSuspend`)が担保する。詳細は `my-local/PLAN-2026-07-11-reconcile-tick.md` を参照。
 - **Consumer — `App.runProbeTick`。** 各 tick はまず MicroVM の AWS 状態を読み、reconcile する: TERMINATED または消失は陳腐化した台帳レコードと schedule を畳む。SUSPENDED は手を出さずネイティブ自身の回復(と DynamoDB TTL)に委ねる。過渡状態は次の tick を待つ。RUNNING な MicroVM は次に idle-timeout の評価に進み、`Probe` の有無で分岐する:
   - **probe あり**: probe エンドポイントを呼び、Healthy/Busy を観測し、台帳を更新する — Busy なら Active のまま、Healthy なら Idle へ移す(idle ストリークの起点を記録)。これが、レスポンスは完了したがバックグラウンド処理が続いている MicroVM を busy として数え続ける仕組みである。
   - **probe なし**: 台帳だけを読み、MicroVM を一切呼ばない。Active レコードは通常その `ServeHTTP` の完了に任せるが、`autoReleaseTimeout` を超えて stale になったもの(claim を解放しないまま死んだリクエスト — [Auto-release](#並行制御-claim-before-act-と-version-トークン)参照)は回収する。Idle レコードは退役を評価する。
@@ -138,6 +138,6 @@ idle になりうる MicroVM(`idle-timeout > 0`)に対し、lamvmgr は Producer
 | `probe.go` | MicroVM の probe エンドポイント呼び出し(`callProbe`) |
 | `store.go` | `vmLedger` interface(DynamoDB の VM 状態台帳)とその実装 |
 | `scheduler_client.go` | Lambda 側 `probeScheduler`(`eventBridgeProbeScheduler`) |
-| `localticker.go` | 非 Lambda `probeScheduler`(`localProbeScheduler`) |
+| `reconcile.go` | 非 Lambda `probeScheduler`(`reconcileScheduler`、台帳 Scan 駆動の anti-entropy ループ) |
 
 各 export シンボルの詳しい振る舞いは GoDoc を参照してください。

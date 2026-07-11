@@ -162,6 +162,39 @@ func TestApp_RunProbeTick(t *testing.T) {
 		}
 	})
 
+	t.Run("probe-less, idle-timeout=0 (one-shot escape hatch): returns immediately, never checks the microvm's live state or the ledger", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().ListMicrovmImages(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.ListMicrovmImagesOutput{
+			Items: []types.MicrovmImageSummary{{Name: aws.String("api"), ImageArn: aws.String("arn:api")}},
+		}, nil)
+		client.EXPECT().GetMicrovmImage(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.GetMicrovmImageOutput{
+			Tags: map[string]string{"lamvmgr:idle-timeout": "0s"},
+		}, nil)
+		// No GetMicrovm expectation: gomock fails the test if a reconcile-style
+		// caller that ticks every ledger record (regardless of whether Start
+		// was ever called for it) ends up checking a one-shot image's microvm
+		// against AWS at all.
+
+		ledger := NewMockvmLedger(ctrl)
+		// No expectation at all: gomock fails the test if this call consults
+		// or mutates the ledger, regardless of what state the record is in —
+		// a record already sitting in vmStateIdle must not be reclaimed just
+		// because a scan-driven caller surfaced it.
+
+		app := newTestApp(t, client, AppOptions{ResourceTagPrefix: "lamvmgr:"})
+		app.ledger = ledger
+
+		stopped, err := app.runProbeTick(context.Background(), probeTick{ImageName: "api", MicrovmID: "vm-1"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !stopped {
+			t.Error("stopped = false, want true")
+		}
+	})
+
 	t.Run("probe-less tick: no vm record, stops tracking without calling the probe endpoint", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
@@ -1326,6 +1359,32 @@ func TestIdleShouldTerminate(t *testing.T) {
 			t.Parallel()
 			if got := idleShouldTerminate(tc.rec, cfg, now); got != tc.want {
 				t.Errorf("idleShouldTerminate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLifecycleManaged(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		probe *string
+		idle  time.Duration
+		want  bool
+	}{
+		{"probe set, idle-timeout 0: managed (probe drives idle detection)", aws.String("/ping"), 0, true},
+		{"probe set, idle-timeout positive: managed", aws.String("/ping"), time.Minute, true},
+		{"probe-less, idle-timeout positive: managed", nil, time.Minute, true},
+		{"probe-less, idle-timeout 0: one-shot escape hatch, not managed", nil, 0, false},
+		{"probe-less, idle-timeout negative: not managed", nil, -time.Second, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &LifecycleConfig{Probe: tc.probe, IdleTimeout: durationPtr(tc.idle)}
+			if got := lifecycleManaged(cfg); got != tc.want {
+				t.Errorf("lifecycleManaged() = %v, want %v", got, tc.want)
 			}
 		})
 	}

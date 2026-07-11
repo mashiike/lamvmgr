@@ -16,9 +16,12 @@ import (
 
 // probeScheduler decides *when* runProbeTick fires for a given MicroVM,
 // without knowing what a tick does — the Producer half of the sweep
-// Producer/Consumer split described in docs/ja/design.md. eventBridgeProbeScheduler
-// backs it with EventBridge Scheduler on Lambda; localProbeScheduler backs
-// it with a goroutine ticker locally.
+// Producer/Consumer split described in docs/ja/design.md.
+// eventBridgeProbeScheduler backs it with per-VM EventBridge Schedules on
+// Lambda; reconcileScheduler backs it off Lambda with a single anti-entropy
+// loop that sweeps every ledger record each round instead of tracking
+// individual MicroVMs, making Start/Stop no-ops for that implementation
+// (see reconcileScheduler's own doc comment).
 type probeScheduler interface {
 	// Start begins periodic ticking for microvmID (running imageName).
 	// Called once after a MicroVM is acquired for an image that needs a tick —
@@ -46,16 +49,28 @@ type probeScheduler interface {
 
 // probeTick is the Producer→Consumer payload: the JSON carried by an
 // EventBridge Schedule's Target.Input (Lambda mode) identifying which
-// MicroVM a tick is for; passed directly in-process by localProbeScheduler
-// (no serialization needed there).
+// MicroVM a tick is for; passed directly in-process by reconcileScheduler
+// (no serialization needed there), one per vmRecord its ScanAll surfaces.
 type probeTick struct {
 	ImageName string `json:"image_name"`
 	MicrovmID string `json:"microvm_id"`
 }
 
+// lifecycleManaged reports whether cfg wants any tick-driven lifecycle
+// management at all. False only for the probe-less, IdleTimeout<=0
+// combination — a deliberate one-shot escape hatch (run to completion,
+// reclaimed only by the ledger's own TTL or the platform's own max
+// lifetime), not an oversight. Shared by startProbingIfConfigured (skip
+// starting a tick for such an image) and runProbeTick (skip acting on a
+// record surfaced by a caller — the reconcile loop — that ticks every
+// ledger record regardless of whether a tick was ever started for it).
+func lifecycleManaged(cfg *LifecycleConfig) bool {
+	return cfg.Probe != nil || *cfg.IdleTimeout > 0
+}
+
 // runProbeTick is the Consumer: one tick's full work, called identically
 // whether triggered by a Lambda invocation (via runProbeTickWithSubTicks) or
-// by localProbeScheduler's ticker goroutine. stopped reports whether ticking
+// by reconcileScheduler's anti-entropy loop. stopped reports whether ticking
 // ended (MicroVM terminated, gone, or reconciled as orphaned) so
 // runProbeTickWithSubTicks knows to stop looping early instead of
 // re-discovering the same state on its next sub-tick.
@@ -92,10 +107,20 @@ type probeTick struct {
 // NewApp guarantees the defaults are set, and ApplyTags never replaces a
 // non-nil base value with a nil override (the same guarantee createAuthToken
 // relies on for AuthTokenTTL).
+//
+// If !lifecycleManaged(cfg), this returns immediately without touching AWS
+// or the ledger at all: a probe-less, IdleTimeout<=0 image is a deliberate
+// one-shot escape hatch, and a caller that ticks every ledger record
+// regardless of whether startProbingIfConfigured ever started a tick for it
+// (the reconcile loop) must not newly subject such a record to idle
+// eviction.
 func (a *App) runProbeTick(ctx context.Context, tick probeTick) (stopped bool, err error) {
 	cfg, imageArn, err := a.configs.Get(ctx, tick.ImageName)
 	if err != nil {
 		return false, fmt.Errorf("resolve lifecycle config for %s: %w", tick.ImageName, err)
+	}
+	if !lifecycleManaged(cfg) {
+		return true, nil
 	}
 
 	out, err := a.client.GetMicrovm(ctx, &lambdamicrovms.GetMicrovmInput{
@@ -354,8 +379,8 @@ func isMicrovmNotFoundErr(err error) bool {
 // schedule's whole-minute rate, so idle detection samples faster than
 // EventBridge Scheduler's rate() floor allows within a single Lambda
 // invocation. Only handleProbeTick (the Lambda-invoked path) calls this;
-// localProbeScheduler's ticker already fires at the exact configured
-// interval and calls runProbeTick directly.
+// reconcileScheduler's loop already fires at the exact configured interval
+// and calls runProbeTick directly.
 //
 // Looping stops as soon as a call reports ticking stopped (MicroVM
 // terminated, gone, or reconciled as orphaned): further calls this
