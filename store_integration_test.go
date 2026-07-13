@@ -877,8 +877,9 @@ func TestDynamoVMLedger_Restore(t *testing.T) {
 }
 
 // TestDynamoVMLedger_AcquireIdleVsClaimForTermination_singleWinner is the
-// required concurrency regression test for the terminate-vs-Tier-1-acquire
-// invariant (see claimAndTerminate's doc comment): Tier 1 placement
+// required concurrency regression test for the
+// terminate-vs-MicroVM-Selection-Tier-1-acquire invariant (see
+// claimAndTerminate's doc comment): MicroVM Selection Tier 1 placement
 // (AcquireIdle) and the idle-timeout terminate path
 // (ClaimForTermination) racing for the same idle vmRecord must produce
 // exactly one winner, never both and never neither.
@@ -1332,9 +1333,9 @@ func TestDynamoVMLedger_TransitionState(t *testing.T) {
 
 // TestDynamoVMLedger_AcquireIdleVsClaimIdleForSuspend_singleWinner is the T6
 // analog of TestDynamoVMLedger_AcquireIdleVsClaimForTermination_singleWinner:
-// Tier 1 placement (AcquireIdle) and the idle-timeout suspend path
-// (ClaimIdleForSuspend) racing for the same idle vmRecord must produce
-// exactly one winner, never both and never neither.
+// MicroVM Selection Tier 1 placement (AcquireIdle) and the idle-timeout
+// suspend path (ClaimIdleForSuspend) racing for the same idle vmRecord must
+// produce exactly one winner, never both and never neither.
 func TestDynamoVMLedger_AcquireIdleVsClaimIdleForSuspend_singleWinner(t *testing.T) {
 	t.Parallel()
 
@@ -1400,11 +1401,11 @@ func TestDynamoVMLedger_AcquireIdleVsClaimIdleForSuspend_singleWinner(t *testing
 
 // TestDynamoVMLedger_AcquireIdleVsTransitionState_singleWinner is A1's
 // regression test: a probe tick's version-conditioned idle observation
-// (TransitionState) and Tier 1 placement (AcquireIdle) racing for the same
-// idle vmRecord must produce exactly one winner. If AcquireIdle wins, the
-// tick's transition must be rejected rather than pushed through, so the
-// record's final state stays vmStateActive — never clobbered back to idle
-// by a tick that observed a now-stale version.
+// (TransitionState) and MicroVM Selection Tier 1 placement (AcquireIdle)
+// racing for the same idle vmRecord must produce exactly one winner. If
+// AcquireIdle wins, the tick's transition must be rejected rather than
+// pushed through, so the record's final state stays vmStateActive — never
+// clobbered back to idle by a tick that observed a now-stale version.
 func TestDynamoVMLedger_AcquireIdleVsTransitionState_singleWinner(t *testing.T) {
 	t.Parallel()
 
@@ -1469,9 +1470,9 @@ func TestDynamoVMLedger_AcquireIdleVsTransitionState_singleWinner(t *testing.T) 
 }
 
 // TestDynamoVMLedger_AcquireSuspendedVsAcquireSuspended_singleWinner covers
-// Tier 2 placement's own self-race, previously untested: two concurrent
-// AcquireSuspended calls for the same suspended vmRecord must produce
-// exactly one winner, never both and never neither.
+// MicroVM Selection Tier 2 placement's own self-race, previously untested:
+// two concurrent AcquireSuspended calls for the same suspended vmRecord must
+// produce exactly one winner, never both and never neither.
 func TestDynamoVMLedger_AcquireSuspendedVsAcquireSuspended_singleWinner(t *testing.T) {
 	t.Parallel()
 

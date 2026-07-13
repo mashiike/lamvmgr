@@ -56,8 +56,8 @@ func (w *cancelOnWriteRecorder) Write(b []byte) (int, error) {
 // call): NewApp requires a non-nil
 // ledger (see its own doc comment), and no test in this file cares about
 // ledger-tracking behavior by default, so every test gets an effectively
-// unlimited MaxConcurrency, no Tier 1 candidates, and a no-op ledger unless
-// it overwrites app.ledger itself. app.prober is likewise a fresh, permissive
+// unlimited MaxConcurrency, no MicroVM Selection Tier 1 candidates, and a
+// no-op ledger unless it overwrites app.ledger itself. app.prober is likewise a fresh, permissive
 // MockprobeScheduler (AnyTimes() on Start/Stop): a positive IdleTimeout —
 // the default here — makes startProbingIfConfigured call it regardless of
 // whether cfg.Probe is set (see its own doc comment), so every test needs
@@ -522,7 +522,7 @@ func TestApp_acquireMicrovm(t *testing.T) {
 		}
 	})
 
-	t.Run("SuspendMax 0: never reuses a suspended one (Tier 2 skipped), always launches a fresh microvm", func(t *testing.T) {
+	t.Run("SuspendMax 0: never reuses a suspended one (MicroVM Selection Tier 2 skipped), always launches a fresh microvm", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		client := NewMockLambdaMicrovmClient(ctrl)
@@ -1210,8 +1210,8 @@ func TestApp_ServeHTTP(t *testing.T) {
 		ledger.EXPECT().SetState(gomock.Any(), gomock.Any(), "vm-1", vmStateActive, endpoint, gomock.Any()).Return(nil)
 		ledger.EXPECT().Delete(gomock.Any(), gomock.Any(), "vm-1").Return(nil)
 		// No SetState(..., vmStateIdle, ...) expectation: gomock fails the
-		// test if the failed backend is handed back to Tier 1 placement
-		// instead of being terminated.
+		// test if the failed backend is handed back to MicroVM Selection
+		// Tier 1 placement instead of being terminated.
 
 		app := newTestApp(t, client, AppOptions{DomainSuffix: "example.com"})
 		app.ledger = ledger

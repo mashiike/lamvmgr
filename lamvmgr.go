@@ -140,7 +140,8 @@ type App struct {
 
 	// ledger tracks every MicroVM's lifecycle state — the source of truth for
 	// idle detection on both probe-configured and probe-less images (see
-	// runProbeLessTick), for Tier 1/Tier 2 placement's candidate search (see
+	// runProbeLessTick), for MicroVM Selection Tier 1/MicroVM Selection
+	// Tier 2 placement's candidate search (see
 	// acquireIdleMicrovm/acquireSuspendedMicrovm), and for enforcing
 	// LifecycleConfig.MaxConcurrency — both derived from a single
 	// vmLedger.List call in acquireMicrovm. NewApp requires it non-nil.
@@ -200,9 +201,10 @@ type App struct {
 // on every LifecycleConfig it sees having a non-nil AuthTokenTTL, runProbeTick
 // and buildIdlePolicy rely on a non-nil IdleTimeout (zero is a valid value —
 // see LifecycleConfig.IdleTimeout's own doc comment) to ever terminate a
-// probe-configured MicroVM, acquireMicrovm's Tier 1/Tier 2 placement rely on
-// a non-nil DrainHeadroom to guard idle/suspended MicroVM reuse,
-// buildIdlePolicy and Tier 2 placement rely on a non-nil SuspendMax (zero
+// probe-configured MicroVM, acquireMicrovm's MicroVM Selection Tier
+// 1/MicroVM Selection Tier 2 placement rely on a non-nil DrainHeadroom to
+// guard idle/suspended MicroVM reuse, buildIdlePolicy and MicroVM Selection
+// Tier 2 placement rely on a non-nil SuspendMax (zero
 // disables the suspend stage — see LifecycleConfig.SuspendMax's own doc
 // comment), and a crypto/rand failure at startup is an unrecoverable
 // environment fault. kong's default:"15m"/default:"2m"/default:"1m"/
@@ -422,9 +424,10 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // proxy's ErrorHandler observed the MicroVM itself fail — see ServeHTTP's own
 // doc comment) terminates the MicroVM immediately, matching lamvmgr's
 // pre-idle-standby behavior; a MicroVM whose backend just failed must not be
-// handed back to Tier 1 placement (see acquireIdleMicrovm) for a future
-// request to fail against again. Otherwise the MicroVM is marked
-// vmStateIdle instead: it stays RUNNING as a Tier 1 placement candidate until
+// handed back to MicroVM Selection Tier 1 placement (see acquireIdleMicrovm)
+// for a future request to fail against again. Otherwise the MicroVM is
+// marked vmStateIdle instead: it stays RUNNING as a MicroVM Selection Tier 1
+// placement candidate until
 // runProbeTick's probe-less idle-timeout evaluation terminates it.
 //
 // ctx is expected to already be a context.WithoutCancel of the original
@@ -589,29 +592,32 @@ func resolveImageName(r *http.Request, domainSuffix string) (string, error) {
 var errMaxConcurrencyExceeded = errors.New("max concurrency exceeded")
 
 // acquireMicrovm acquires a running MicroVM for imageArn (running imageName),
-// trying Tier 1 placement first — reusing an already-running, currently idle
-// MicroVM (see acquireIdleMicrovm) — then Tier 2 placement — resuming an
-// already-suspended MicroVM (see acquireSuspendedMicrovm), for an image with
-// a positive SuspendMax — before falling back to a fresh one via RunMicrovm.
+// trying MicroVM Selection Tier 1 placement first — reusing an
+// already-running, currently idle MicroVM (see acquireIdleMicrovm) — then
+// MicroVM Selection Tier 2 placement — resuming an already-suspended
+// MicroVM (see acquireSuspendedMicrovm), for an image with a positive
+// SuspendMax — before falling back to a fresh one via RunMicrovm.
 // A freshly launched MicroVM begins ticking before this returns whenever it
 // needs one (cfg.Probe set, or a positive cfg.IdleTimeout — see
-// startProbingIfConfigured); acquireIdleMicrovm's Tier 1 reuse never calls
-// Start again for it. On Lambda, that's because the original launch's
-// EventBridge Schedule is still live and untouched by reuse. Off Lambda,
-// under reconcileScheduler, Start is a no-op regardless — every ledger
-// record is swept every round independent of Tier — so there is no
-// per-VM tick state to skip starting in the first place. A Tier 2-resumed
-// MicroVM had its tick schedule deleted when it was suspended (Lambda) or
-// simply stopped appearing reconcile-relevant while SUSPENDED (off
-// Lambda), so acquireSuspendedMicrovm's resumeMicrovm starts probing again
+// startProbingIfConfigured); acquireIdleMicrovm's MicroVM Selection Tier 1
+// reuse never calls Start again for it. On Lambda, that's because the
+// original launch's EventBridge Schedule is still live and untouched by
+// reuse. Off Lambda, under reconcileScheduler, Start is a no-op regardless —
+// every ledger record is swept every round independent of MicroVM Selection
+// Tier — so there is no per-VM tick state to skip starting in the first
+// place. A MicroVM Selection Tier 2-resumed MicroVM had its tick schedule
+// deleted when it was suspended (Lambda) or simply stopped appearing
+// reconcile-relevant while SUSPENDED (off Lambda), so
+// acquireSuspendedMicrovm's resumeMicrovm starts probing again
 // after the resume succeeds either way.
 //
 // Before doing any of that, this enforces cfg.MaxConcurrency (see
 // resolveMaxConcurrency): if imageArn already has that many MicroVMs
 // in-flight, it returns errMaxConcurrencyExceeded without acquiring anything.
-// This gate sits ahead of Tier 1 placement as well as the fresh-launch path,
-// since a Tier 1 idle-to-active claim also adds to in-flight. The in-flight
-// count and both tiers' placement candidates are all derived from a single
+// This gate sits ahead of MicroVM Selection Tier 1 placement as well as the
+// fresh-launch path, since a MicroVM Selection Tier 1 idle-to-active claim
+// also adds to in-flight. The in-flight count and both MicroVM Selection
+// Tiers' placement candidates are all derived from a single
 // vmLedger.List call (a strongly consistent read across imageArn's whole
 // partition, see its own doc comment), rather than one query per concern —
 // avoiding three consistent reads over the same partition per request. The
@@ -695,17 +701,17 @@ func (a *App) acquireMicrovm(ctx context.Context, imageName, imageArn string, cf
 	return endpoint, microvmID, nil
 }
 
-// acquireIdleMicrovm attempts Tier 1 placement: reusing an already-running,
-// currently vmStateIdle MicroVM for imageArn instead of launching a fresh
-// one, searching among recs (imageArn's currently vmStateIdle records, see
-// acquireMicrovm). ok is false if imageArn has no usable idle MicroVM right
-// now — either recs is empty, none satisfy the DrainHeadroom guard below, or
-// every candidate was lost to a concurrent claimant — in which case the
-// caller falls back to a fresh launch.
+// acquireIdleMicrovm attempts MicroVM Selection Tier 1 placement: reusing
+// an already-running, currently vmStateIdle MicroVM for imageArn instead of
+// launching a fresh one, searching among recs (imageArn's currently
+// vmStateIdle records, see acquireMicrovm). ok is false if imageArn has no
+// usable idle MicroVM right now — either recs is empty, none satisfy the
+// DrainHeadroom guard below, or every candidate was lost to a concurrent
+// claimant — in which case the caller falls back to a fresh launch.
 //
-// cfg.IdleTimeout == 0 opts imageArn out of Tier 1 entirely (an
-// idle-timeout of 0 means every MicroVM is terminated before it can ever
-// become idle — see runProbeTick and ServeHTTP's probe-less path), so this
+// cfg.IdleTimeout == 0 opts imageArn out of MicroVM Selection Tier 1
+// entirely (an idle-timeout of 0 means every MicroVM is terminated before
+// it can ever become idle — see runProbeTick and ServeHTTP's probe-less path), so this
 // returns immediately without even considering recs.
 //
 // Otherwise, only candidates with at least cfg.DrainHeadroom of remaining
@@ -738,35 +744,35 @@ func (a *App) acquireIdleMicrovm(ctx context.Context, imageArn string, cfg *Life
 		id := rec.microvmID()
 		if err := a.ledger.AcquireIdle(ctx, imageArn, id, rec.Version, now); err != nil {
 			if errors.Is(err, errVMRecordClaimLost) {
-				slog.DebugContext(ctx, "tier 1: idle microvm claimed by a concurrent caller, trying next candidate", "image_arn", imageArn, "microvm_id", id)
+				slog.DebugContext(ctx, "microvm selection tier 1: idle microvm claimed by a concurrent caller, trying next candidate", "image_arn", imageArn, "microvm_id", id)
 				continue
 			}
 			return "", "", false, fmt.Errorf("acquire idle microvm %s for image %s: %w", id, imageArn, err)
 		}
-		slog.InfoContext(ctx, "tier 1: reusing idle microvm", "image_arn", imageArn, "microvm_id", id, "endpoint", rec.Endpoint)
+		slog.InfoContext(ctx, "microvm selection tier 1: reusing idle microvm", "image_arn", imageArn, "microvm_id", id, "endpoint", rec.Endpoint)
 		return rec.Endpoint, id, true, nil
 	}
 	return "", "", false, nil
 }
 
-// acquireSuspendedMicrovm attempts Tier 2 placement: resuming an
-// already-suspended MicroVM for imageArn instead of launching a fresh one,
-// searching among recs (imageArn's currently vmStateSuspended records, see
-// acquireMicrovm). ok is false if imageArn has no usable suspended MicroVM
-// right now — either cfg.SuspendMax is 0 (this image never suspends — see
-// retireIdle — so Tier 2 never participates), recs is empty, none satisfy
-// the DrainHeadroom guard below, every candidate was lost to a concurrent
-// claimant, or every won candidate failed to resume — in which case the
-// caller falls back to a fresh launch.
+// acquireSuspendedMicrovm attempts MicroVM Selection Tier 2 placement:
+// resuming an already-suspended MicroVM for imageArn instead of launching a
+// fresh one, searching among recs (imageArn's currently vmStateSuspended
+// records, see acquireMicrovm). ok is false if imageArn has no usable
+// suspended MicroVM right now — either cfg.SuspendMax is 0 (this image
+// never suspends — see retireIdle — so MicroVM Selection Tier 2 never
+// participates), recs is empty, none satisfy the DrainHeadroom guard below,
+// every candidate was lost to a concurrent claimant, or every won candidate
+// failed to resume — in which case the caller falls back to a fresh launch.
 //
 // Candidate selection and the DrainHeadroom guard mirror acquireIdleMicrovm's
-// Tier 1 exactly (least remaining lifetime tried first, so a resumed
-// MicroVM is never handed a request it can't finish before AWS's own 8-hour
+// MicroVM Selection Tier 1 exactly (least remaining lifetime tried first,
+// so a resumed MicroVM is never handed a request it can't finish before AWS's own 8-hour
 // cap reclaims it). vmLedger.AcquireSuspended's exclusive claim
 // (vmStateSuspended → vmStateActive) must win before ResumeMicrovm is ever
 // issued — the suspended→active leg of the same claim-before-act invariant
 // claimAndTerminate enforces for terminate. errVMRecordClaimLost falls
-// through to the next candidate, the same as Tier 1.
+// through to the next candidate, the same as MicroVM Selection Tier 1.
 //
 // Once claimed, resuming the winning candidate — issuing ResumeMicrovm,
 // waiting for RUNNING (see waitForRunning), recording the resulting
@@ -799,7 +805,7 @@ func (a *App) acquireSuspendedMicrovm(ctx context.Context, imageName, imageArn s
 		expiresAt := rec.CreatedAt.Add(microvmMaxLifetimeSeconds * time.Second).Unix()
 		if err := a.ledger.AcquireSuspended(ctx, imageArn, id, rec.Version, expiresAt, now); err != nil {
 			if errors.Is(err, errVMRecordClaimLost) {
-				slog.DebugContext(ctx, "tier 2: suspended microvm claimed by a concurrent caller, trying next candidate", "image_arn", imageArn, "microvm_id", id)
+				slog.DebugContext(ctx, "microvm selection tier 2: suspended microvm claimed by a concurrent caller, trying next candidate", "image_arn", imageArn, "microvm_id", id)
 				continue
 			}
 			return "", "", false, fmt.Errorf("acquire suspended microvm %s for image %s: %w", id, imageArn, err)
@@ -807,18 +813,18 @@ func (a *App) acquireSuspendedMicrovm(ctx context.Context, imageName, imageArn s
 
 		resumedEndpoint, resumeErr := a.resumeMicrovm(ctx, imageName, imageArn, id, cfg)
 		if resumeErr != nil {
-			slog.WarnContext(ctx, "tier 2: resume failed, dropping stale ledger record and trying next candidate", "image_arn", imageArn, "microvm_id", id, "error", resumeErr)
+			slog.WarnContext(ctx, "microvm selection tier 2: resume failed, dropping stale ledger record and trying next candidate", "image_arn", imageArn, "microvm_id", id, "error", resumeErr)
 			a.deleteVMRecord(ctx, imageArn, id)
 			continue
 		}
-		slog.InfoContext(ctx, "tier 2: resumed suspended microvm", "image_arn", imageArn, "microvm_id", id, "endpoint", resumedEndpoint)
+		slog.InfoContext(ctx, "microvm selection tier 2: resumed suspended microvm", "image_arn", imageArn, "microvm_id", id, "endpoint", resumedEndpoint)
 		return resumedEndpoint, id, true, nil
 	}
 	return "", "", false, nil
 }
 
-// resumeMicrovm issues ResumeMicrovm for a Tier 2 candidate already claimed
-// by vmLedger.AcquireSuspended (see acquireSuspendedMicrovm), waits for it to
+// resumeMicrovm issues ResumeMicrovm for a MicroVM Selection Tier 2
+// candidate already claimed by vmLedger.AcquireSuspended (see acquireSuspendedMicrovm), waits for it to
 // reach RUNNING, records the resulting endpoint in the ledger, and
 // re-creates its tick schedule via startProbingIfConfigured — suspending a
 // MicroVM always deletes its schedule (see claimAndSuspendIdle in
@@ -847,7 +853,7 @@ func (a *App) resumeMicrovm(ctx context.Context, imageName, imageArn, microvmID 
 // remainingLifetime returns how much longer a MicroVM created at createdAt
 // may run before it reaches microvmMaxLifetimeSeconds, the platform's
 // absolute lifetime cap — the basis for LifecycleConfig.DrainHeadroom's
-// Tier 1 reuse guard (see acquireIdleMicrovm).
+// MicroVM Selection Tier 1 reuse guard (see acquireIdleMicrovm).
 func remainingLifetime(now, createdAt time.Time) time.Duration {
 	return time.Duration(microvmMaxLifetimeSeconds)*time.Second - now.Sub(createdAt)
 }
@@ -924,7 +930,7 @@ const nativeSuspendedDurationSeconds = 60
 // so it's a fail-safe, not the primary terminate mechanism.
 //
 // AutoResumeEnabled is always false: lamvmgr drives resume itself, explicitly,
-// via Tier 2 placement (see acquireSuspendedMicrovm) when a request arrives
+// via MicroVM Selection Tier 2 placement (see acquireSuspendedMicrovm) when a request arrives
 // for an image with a suspended MicroVM. AWS's own auto-resume-on-traffic
 // would be a second, uncoordinated resume trigger outside the ledger's
 // claim-before-act invariant, so it stays disabled.
@@ -968,7 +974,7 @@ func buildIdlePolicy(cfg *LifecycleConfig) *types.IdlePolicy {
 // reaches any other terminal-ish state or ctx is canceled first.
 //
 // waitForRunning is called after both RunMicrovm (fresh launch, transient
-// state: PENDING) and ResumeMicrovm (Tier 2 resume, see resumeMicrovm).
+// state: PENDING) and ResumeMicrovm (MicroVM Selection Tier 2 resume, see resumeMicrovm).
 // SUSPENDED is tolerated as a transient state because a MicroVM being resumed
 // may still briefly report it before reaching RUNNING; it is just polled again
 // until it reaches RUNNING or a genuinely terminal state.

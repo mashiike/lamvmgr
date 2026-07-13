@@ -595,7 +595,7 @@ func TestApp_RunProbeTick(t *testing.T) {
 		}
 	})
 
-	t.Run("probe-less tick: idle claim lost to a concurrent tier 1 acquire while attempting to suspend, backs off", func(t *testing.T) {
+	t.Run("probe-less tick: idle claim lost to a concurrent microvm selection tier 1 acquire while attempting to suspend, backs off", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		client := NewMockLambdaMicrovmClient(ctrl)
@@ -609,8 +609,8 @@ func TestApp_RunProbeTick(t *testing.T) {
 			State: types.MicrovmStateRunning,
 		}, nil)
 		// No SuspendMicrovm/TerminateMicrovm expectation: gomock fails the
-		// test if this call acts on a microvm a concurrent Tier 1 acquire
-		// already claimed.
+		// test if this call acts on a microvm a concurrent MicroVM
+		// Selection Tier 1 acquire already claimed.
 
 		ledger := NewMockvmLedger(ctrl)
 		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{
@@ -633,7 +633,7 @@ func TestApp_RunProbeTick(t *testing.T) {
 		}
 	})
 
-	t.Run("probe-less tick: idle claim lost to a concurrent tier 1 acquire, backs off without terminating", func(t *testing.T) {
+	t.Run("probe-less tick: idle claim lost to a concurrent microvm selection tier 1 acquire, backs off without terminating", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		client := NewMockLambdaMicrovmClient(ctrl)
@@ -647,7 +647,8 @@ func TestApp_RunProbeTick(t *testing.T) {
 			State: types.MicrovmStateRunning,
 		}, nil)
 		// No TerminateMicrovm expectation: gomock fails the test if this call
-		// terminates a microvm a concurrent Tier 1 acquire already claimed.
+		// terminates a microvm a concurrent MicroVM Selection Tier 1 acquire
+		// already claimed.
 
 		ledger := NewMockvmLedger(ctrl)
 		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{

@@ -93,7 +93,7 @@ An invalid `lamvmgr:trigger` value (a tag typo, say) fails closed to `none` rath
 ## Lifecycle
 
 - **1 MicroVM = 1 in-flight request**, the same model as a Lambda execution environment. A busy MicroVM never shares a request with another; a new request while it's busy launches a new MicroVM.
-- Placement tries, in order: **Tier 1** reuse an idle MicroVM (~0s) → **Tier 2** resume a suspended MicroVM (~1s, only for images with `suspend-max > 0`) → **Tier 3** launch a fresh one (~2s).
+- Placement tries, in order: **MicroVM Selection Tier 1** reuse an idle MicroVM (~0s) → **MicroVM Selection Tier 2** resume a suspended MicroVM (~1s, only for images with `suspend-max > 0`) → **MicroVM Selection Tier 3** launch a fresh one (~2s).
 - **Probe-driven vs. probe-less idle detection**: if `probe` is set, lamvmgr periodically calls that path on the MicroVM to tell Busy from Healthy(idle); if unset (probe-less), a MicroVM is considered idle as soon as its response is sent, and is retired right away — this is a supported, permanent mode, not a fallback.
 - **`trigger`** (default `none`) gates whether an incoming HTTP request may reach an image at all: only an image explicitly tagged `trigger=http` is reachable through the proxy; an unset or invalid value fails closed to `none` (404).
 

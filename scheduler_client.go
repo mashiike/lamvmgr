@@ -203,8 +203,8 @@ func (s *eventBridgeProbeScheduler) createSchedule(ctx context.Context, name, fu
 // Stop implements probeScheduler by deleting microvmID's schedule
 // unconditionally, tolerating it already being gone. It deletes rather than
 // disables: a disabled schedule never fires again, losing the tick that
-// detects a native terminate. A later Tier 2 resume recreates a fresh
-// schedule via resumeMicrovm's startProbingIfConfigured.
+// detects a native terminate. A later MicroVM Selection Tier 2 resume
+// recreates a fresh schedule via resumeMicrovm's startProbingIfConfigured.
 func (s *eventBridgeProbeScheduler) Stop(ctx context.Context, microvmID string) error {
 	return s.deleteSchedule(ctx, scheduleName(microvmID))
 }
