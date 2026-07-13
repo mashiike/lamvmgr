@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/lambdamicrovms"
 )
 
@@ -76,4 +78,25 @@ func resolveMicrovmImage(ctx context.Context, client LambdaMicrovmClient, imageN
 	}
 
 	return imageArn, getOut.Tags, nil
+}
+
+// imageNameFromArn extracts the MicroVM image name from a MicroVM image ARN
+// (arn:aws:lambda:<region>:<account-id>:microvm-image:<name> — see AWS's
+// MicroVM images guide, docs.aws.amazon.com/lambda/latest/dg/microvms-images.html).
+// Used by the reconcile loop, which only has an image's arn (the ledger's
+// PK) and needs its name to build a probeTick. Uses aws-sdk-go-v2's arn
+// package (already part of the core aws module, not a new dependency)
+// rather than hand-rolled parsing: arn.Parse validates the "arn:" prefix
+// and splits into 6 sections, leaving Resource as "microvm-image:<name>";
+// the name is everything after that inner ':'.
+func imageNameFromArn(imageArn string) (string, error) {
+	a, err := arn.Parse(imageArn)
+	if err != nil {
+		return "", fmt.Errorf("parse microvm image arn %q: %w", imageArn, err)
+	}
+	_, name, ok := strings.Cut(a.Resource, ":")
+	if !ok {
+		return "", fmt.Errorf("malformed microvm image arn resource %q", a.Resource)
+	}
+	return name, nil
 }

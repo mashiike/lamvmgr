@@ -27,7 +27,7 @@ type CLI struct {
 
 	// AutoEnsure controls how Run brings up the AWS resources it depends on
 	// at startup: DynamoDBTable, and — only on Lambda runtime, since
-	// localProbeScheduler never touches EventBridge Scheduler — the
+	// reconcileScheduler never touches EventBridge Scheduler — the
 	// SchedulerGroupName schedule group. true (default) creates each
 	// resource if needed (see ensureTable, ensureScheduleGroup); false
 	// only verifies each already exists (see verifyTableExists,
@@ -56,7 +56,7 @@ type CLI struct {
 // lamvmgr has no fallback path for probe-driven idle detection without it.
 // On Lambda runtime, the SchedulerGroupName schedule group is equally
 // required (see ensureScheduleGroup, verifyScheduleGroupExists); off Lambda,
-// ridge.OnLambdaRuntime is false and localProbeScheduler never uses
+// ridge.OnLambdaRuntime is false and reconcileScheduler never uses
 // EventBridge Scheduler, so the group is left untouched.
 func (cli *CLI) Run(ctx context.Context) error {
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx)

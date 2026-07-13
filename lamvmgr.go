@@ -147,12 +147,18 @@ type App struct {
 	ledger vmLedger
 
 	// prober is nil until Run selects and constructs an implementation
-	// (eventBridgeProbeScheduler on Lambda, localProbeScheduler otherwise)
-	// — see Run's doc comment for why this can't happen in NewApp. Reached
-	// whenever a MicroVM needs a tick: startProbingIfConfigured starts one for
-	// any image with cfg.Probe set or a positive cfg.IdleTimeout, and
-	// runProbeTick's reconcile/retire paths stop it. Only the probe-less
-	// one-shot case (cfg.Probe nil and cfg.IdleTimeout 0) never touches it.
+	// (eventBridgeProbeScheduler on Lambda, reconcileScheduler otherwise) —
+	// see Run's doc comment for why this can't happen in NewApp.
+	//
+	// On Lambda, tick delivery is still per-VM: startProbingIfConfigured
+	// calls Start for any image with cfg.Probe set or a positive
+	// cfg.IdleTimeout (skipped for the probe-less, IdleTimeout<=0 one-shot
+	// case — see lifecycleManaged), and runProbeTick's reconcile/retire
+	// paths call Stop once a MicroVM no longer needs one. Off Lambda,
+	// reconcileScheduler makes Start/Stop no-ops: every ledger record is
+	// swept every round regardless of who placed it, so there is no
+	// per-VM tick to start or stop — lifecycleManaged's guard inside
+	// runProbeTick itself is what keeps a one-shot image untouched instead.
 	prober probeScheduler
 
 	// pollInterval is waitForRunning's poll interval. It defaults to
@@ -208,7 +214,7 @@ type App struct {
 // that constraint only applies to eventBridgeProbeScheduler (EventBridge
 // Scheduler's rate() has no finer unit), so Run enforces it lazily — via
 // normalizeEventBridgeProbeInterval — only when actually constructing that
-// scheduler on Lambda runtime. localProbeScheduler has no such restriction.
+// scheduler on Lambda runtime. reconcileScheduler has no such restriction.
 func NewApp(opts AppOptions, client LambdaMicrovmClient, schedulerClient SchedulerClient, ledger vmLedger) (*App, error) {
 	if opts.AuthTokenTTL == nil {
 		return nil, errors.New("lamvmgr: AppOptions.AuthTokenTTL must be set")
@@ -589,10 +595,16 @@ var errMaxConcurrencyExceeded = errors.New("max concurrency exceeded")
 // a positive SuspendMax — before falling back to a fresh one via RunMicrovm.
 // A freshly launched MicroVM begins ticking before this returns whenever it
 // needs one (cfg.Probe set, or a positive cfg.IdleTimeout — see
-// startProbingIfConfigured); a Tier 1-reused MicroVM is already ticking from
-// its original launch, so acquireIdleMicrovm doesn't start it again. A Tier 2-resumed MicroVM had its
-// tick schedule deleted when it was suspended, so acquireSuspendedMicrovm's
-// resumeMicrovm starts probing again after the resume succeeds.
+// startProbingIfConfigured); acquireIdleMicrovm's Tier 1 reuse never calls
+// Start again for it. On Lambda, that's because the original launch's
+// EventBridge Schedule is still live and untouched by reuse. Off Lambda,
+// under reconcileScheduler, Start is a no-op regardless — every ledger
+// record is swept every round independent of Tier — so there is no
+// per-VM tick state to skip starting in the first place. A Tier 2-resumed
+// MicroVM had its tick schedule deleted when it was suspended (Lambda) or
+// simply stopped appearing reconcile-relevant while SUSPENDED (off
+// Lambda), so acquireSuspendedMicrovm's resumeMicrovm starts probing again
+// after the resume succeeds either way.
 //
 // Before doing any of that, this enforces cfg.MaxConcurrency (see
 // resolveMaxConcurrency): if imageArn already has that many MicroVMs
@@ -841,16 +853,19 @@ func remainingLifetime(now, createdAt time.Time) time.Duration {
 }
 
 // startProbingIfConfigured begins periodic ticking for microvmID via
-// a.prober whenever cfg.Probe is set or cfg.IdleTimeout is positive:
-// runProbeTick needs a running EventBridge Schedule/localProbeScheduler
-// entry either way — to sample Healthy/Busy for a probe-configured image
-// (even with a zero idle-timeout, since the first Healthy observation is
-// what triggers termination for such an image — see runProbeTick's own doc
-// comment), or to evaluate the ledger's idle-timeout against LastActivity
-// alone for a probe-less one. Probe-less (cfg.Probe == nil) with a zero
-// idle-timeout is the only no-op case: every MicroVM for such an image is
-// terminated before it could ever need a tick (see ServeHTTP's probe-less
-// path, acquireIdleMicrovm).
+// a.prober whenever lifecycleManaged(cfg) — cfg.Probe is set or
+// cfg.IdleTimeout is positive: runProbeTick needs a running EventBridge
+// Schedule/reconcile-visible ledger record either way — to sample
+// Healthy/Busy for a probe-configured image (even with a zero
+// idle-timeout, since the first Healthy observation is what triggers
+// termination for such an image — see runProbeTick's own doc comment), or
+// to evaluate the ledger's idle-timeout against LastActivity alone for a
+// probe-less one. Probe-less (cfg.Probe == nil) with a zero idle-timeout is
+// the only no-op case (see lifecycleManaged) — a deliberate one-shot escape
+// hatch, not merely because ServeHTTP's probe-less path already terminates
+// such a MicroVM before it could need a tick (see acquireIdleMicrovm):
+// runProbeTick itself also refuses to act on such a record if reconcile's
+// ScanAll surfaces one anyway.
 //
 // Before starting, it logs a warning if cfg.IdleTimeout is positive but
 // smaller than a.probeInterval (see idleTimeoutBelowProbeInterval): idle
@@ -858,7 +873,7 @@ func remainingLifetime(now, createdAt time.Time) time.Duration {
 // granularity can't actually be honored, regardless of whether cfg.Probe is
 // set.
 func (a *App) startProbingIfConfigured(ctx context.Context, imageName, microvmID string, cfg *LifecycleConfig) error {
-	if cfg.Probe == nil && *cfg.IdleTimeout <= 0 {
+	if !lifecycleManaged(cfg) {
 		return nil
 	}
 	if idleTimeoutBelowProbeInterval(cfg, a.probeInterval) {
@@ -1051,19 +1066,18 @@ func (a *App) handleProbeTick(w http.ResponseWriter, r *http.Request) {
 
 // Run starts the App. It selects and constructs a.prober — the
 // probeScheduler implementation matching this run's environment
-// (eventBridgeProbeScheduler on Lambda, localProbeScheduler otherwise) —
+// (eventBridgeProbeScheduler on Lambda, reconcileScheduler otherwise) —
 // then runs ridge (as an HTTP server locally, or as the Lambda handler on
 // Lambda runtime — ridge itself decides which) until ctx is canceled.
 //
-// a.prober can't be constructed in NewApp: localProbeScheduler's ticker
-// goroutines must live for the App's whole run, but NewApp has no ctx of
-// its own to derive that lifetime from (see localProbeScheduler's doc
-// comment on why it holds one at all).
+// a.prober can't be constructed in NewApp: reconcileScheduler's loop
+// goroutine must live for the App's whole run, but NewApp has no ctx of its
+// own to derive that lifetime from.
 //
 // On Lambda runtime, Run also normalizes a.probeInterval via
 // normalizeEventBridgeProbeInterval before constructing
 // eventBridgeProbeScheduler, returning an error if it's below
-// eventBridgeProbeIntervalFloor. localProbeScheduler uses a.probeInterval
+// eventBridgeProbeIntervalFloor. reconcileScheduler uses a.probeInterval
 // as-is, with no such floor.
 func (a *App) Run(ctx context.Context) error {
 	if ridge.OnLambdaRuntime() {
@@ -1076,7 +1090,7 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		a.prober = newEventBridgeProbeScheduler(a.schedulerClient, a.opts.SchedulerGroupName, aws.ToString(a.opts.SchedulerRoleArn), effectiveInterval, time.Duration(microvmMaxLifetimeSeconds)*time.Second)
 	} else {
-		a.prober = newLocalProbeScheduler(ctx, a.probeInterval, a.runProbeTick)
+		a.prober = newReconcileScheduler(ctx, a.ledger, a.probeInterval, a.runProbeTick)
 	}
 	defer a.prober.StopAll()
 

@@ -75,6 +75,12 @@ func vmSK(microvmID string) string { return "VM#" + microvmID }
 // data).
 func (rec vmRecord) microvmID() string { return strings.TrimPrefix(rec.SK, "VM#") }
 
+// imageArn recovers a vmRecord's image ARN from its PK, inverting imagePK.
+// Used by callers that discover records via ScanAll, which spans every
+// image and so — unlike List — has no already-known imageArn to pass
+// alongside the record.
+func (rec vmRecord) imageArn() string { return strings.TrimPrefix(rec.PK, "IMAGE#") }
+
 // errVMRecordConflict is returned by vmLedger.SetState when a record was
 // concurrently modified since it was last read, and the retry budget was
 // exhausted. Concurrent writers for the same MicroVM ID are a real, if
@@ -147,6 +153,15 @@ type vmLedger interface {
 	// MicroVMs and let acquireMicrovm admit past the limit, or miss a
 	// freshly available placement candidate.
 	List(ctx context.Context, imageArn string) ([]vmRecord, error)
+
+	// ScanAll returns every image's vmRecord via a single, internally
+	// paginated table Scan — the reconcile loop's per-round input (see
+	// reconcileScheduler). Unlike List, eventually consistent: reconcile's
+	// correctness comes from runProbeTick's own claim-before-act writes
+	// (TransitionState, ClaimForTermination, ClaimIdleForSuspend), not from
+	// Scan's freshness — a stale snapshot just means "lose the claim race"
+	// or "pick it up next round" instead of an under-count.
+	ScanAll(ctx context.Context) ([]vmRecord, error)
 
 	// AcquireIdle attempts Tier 1 placement's exclusive claim over
 	// microvmID's vmRecord: transitions it from vmStateIdle to vmStateActive,
@@ -223,7 +238,42 @@ type vmLedger interface {
 	// not reset the current idle streak's start. Every other transition sets
 	// LastActivity to now.
 	TransitionState(ctx context.Context, imageArn, microvmID, fromState, toState, expectedVersion string, now time.Time) error
+
+	// ClaimTick attempts the reconcile loop's shared TICK#ALL lease
+	// claim/renewal for one round (see reconcileScheduler): succeeds (true)
+	// if the lease is unclaimed, the previous owner's lease has expired, or
+	// ownerID already holds it (renewal) — in which case it's overwritten
+	// with Owner=ownerID and ExpiresAt=now.Add(ttl). Returns (false, nil) —
+	// not an error — if a different owner's lease is still live: the caller
+	// must skip Scan+reconcile for this round entirely.
+	//
+	// The same-owner renewal branch is load-bearing, not an optimization:
+	// without it, a lease TTL sized to survive one round would make every
+	// process lose the claim to nobody the round after it won (nobody's
+	// ExpiresAt has passed, but the lease also isn't "unclaimed" anymore).
+	ClaimTick(ctx context.Context, ownerID string, now time.Time, ttl time.Duration) (bool, error)
 }
+
+// tickLease is the reconcile loop's shared TICK#ALL lease item, stored in
+// the same table as vmRecord — ScanAll's begins_with("IMAGE#") filter
+// already excludes it, so no second table or GSI is needed.
+type tickLease struct {
+	PK    string `dynamo:"PK,hash"`
+	SK    string `dynamo:"SK,range"`
+	Owner string
+
+	// ExpiresAt doubles as this item's own DynamoDB TTL sweep marker (see
+	// recordTableTTLAttribute, which targets "ExpiresAt" table-wide) — no
+	// separate attribute needed. The TTL sweep's own delay (up to ~48h)
+	// doesn't matter: ClaimTick's own attribute-value comparison, not TTL,
+	// is what governs the lease.
+	ExpiresAt int64
+}
+
+const (
+	tickLeasePK = "TICK#ALL"
+	tickLeaseSK = "LEASE"
+)
 
 // dynamoVMLedger is vmLedger backed by DynamoDB via guregu/dynamo/v2.
 type dynamoVMLedger struct {
@@ -329,6 +379,33 @@ func (s *dynamoVMLedger) List(ctx context.Context, imageArn string) ([]vmRecord,
 		return nil, fmt.Errorf("list vms for image %s: %w", imageArn, err)
 	}
 	return recs, nil
+}
+
+// ScanAll implements vmLedger.
+func (s *dynamoVMLedger) ScanAll(ctx context.Context) ([]vmRecord, error) {
+	var recs []vmRecord
+	err := s.table.Scan().
+		Filter("begins_with($, ?)", attrPK, "IMAGE#").
+		All(ctx, &recs)
+	if err != nil {
+		return nil, fmt.Errorf("scan all vm records: %w", err)
+	}
+	return recs, nil
+}
+
+// ClaimTick implements vmLedger.
+func (s *dynamoVMLedger) ClaimTick(ctx context.Context, ownerID string, now time.Time, ttl time.Duration) (bool, error) {
+	lease := tickLease{PK: tickLeasePK, SK: tickLeaseSK, Owner: ownerID, ExpiresAt: now.Add(ttl).Unix()}
+	err := s.table.Put(lease).
+		If("attribute_not_exists(PK) OR 'ExpiresAt' < ? OR 'Owner' = ?", now.Unix(), ownerID).
+		Run(ctx)
+	if err == nil {
+		return true, nil
+	}
+	if dynamo.IsCondCheckFailed(err) {
+		return false, nil
+	}
+	return false, fmt.Errorf("claim tick lease: %w", err)
 }
 
 // AcquireIdle implements vmLedger.
