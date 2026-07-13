@@ -17,7 +17,6 @@ linters:
     generated: strict
     paths:
       - testdata
-      - my-local
 
 formatters:
   enable:

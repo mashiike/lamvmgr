@@ -172,16 +172,8 @@ func TestApp_RunProbeTick(t *testing.T) {
 		client.EXPECT().GetMicrovmImage(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.GetMicrovmImageOutput{
 			Tags: map[string]string{"lamvmgr:idle-timeout": "0s"},
 		}, nil)
-		// No GetMicrovm expectation: gomock fails the test if a reconcile-style
-		// caller that ticks every ledger record (regardless of whether Start
-		// was ever called for it) ends up checking a one-shot image's microvm
-		// against AWS at all.
 
 		ledger := NewMockvmLedger(ctrl)
-		// No expectation at all: gomock fails the test if this call consults
-		// or mutates the ledger, regardless of what state the record is in —
-		// a record already sitting in vmStateIdle must not be reclaimed just
-		// because a scan-driven caller surfaced it.
 
 		app := newTestApp(t, client, AppOptions{ResourceTagPrefix: "lamvmgr:"})
 		app.ledger = ledger

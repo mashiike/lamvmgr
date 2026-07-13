@@ -44,9 +44,6 @@ func TestReconcileScheduler_multiProcess_dedup(t *testing.T) {
 		return false, nil
 	}
 
-	// A long interval keeps each scheduler's own background loop from
-	// firing during the test; round is invoked directly and concurrently
-	// below to simulate both processes' tick landing in the same instant.
 	schedA := newReconcileScheduler(ctx, ledgerA, time.Hour, run)
 	defer schedA.StopAll()
 	schedB := newReconcileScheduler(ctx, ledgerB, time.Hour, run)

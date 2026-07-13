@@ -20,7 +20,7 @@ func newTestDynamoVMLedger(t *testing.T) (*dynamoVMLedger, string, string) {
 	if err := ensureTable(context.Background(), db, tableName); err != nil {
 		t.Fatalf("ensure table: %v", err)
 	}
-	return newDynamoVMLedger(db.Table(tableName)), "arn:aws:lambda:us-east-1:123456789012:microvm-image/api", "microvm-1"
+	return newDynamoVMLedger(db.Table(tableName)), "arn:aws:lambda:us-east-1:123456789012:microvm-image:api", "microvm-1"
 }
 
 func TestDynamoVMLedger_RegisterGetDeleteRoundTrip(t *testing.T) {
@@ -334,7 +334,7 @@ func TestDynamoVMLedger_SetState(t *testing.T) {
 func TestDynamoVMLedger_List(t *testing.T) {
 	t.Parallel()
 
-	const imageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image/api"
+	const imageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image:api"
 
 	t.Run("returns every state's records for the image in a single read", func(t *testing.T) {
 		t.Parallel()
@@ -430,7 +430,7 @@ func TestDynamoVMLedger_List(t *testing.T) {
 		ctx := context.Background()
 		now := time.Now().UTC()
 
-		const otherImageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image/other"
+		const otherImageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image:other"
 		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
 			t.Fatalf("register: %v", err)
 		}
@@ -453,7 +453,7 @@ func TestDynamoVMLedger_ScanAll(t *testing.T) {
 		ctx := context.Background()
 		now := time.Now().UTC()
 
-		const otherImageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image/other"
+		const otherImageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image:other"
 		if err := ledger.Register(ctx, imageArn, "vm-1", now); err != nil {
 			t.Fatalf("register vm-1: %v", err)
 		}
