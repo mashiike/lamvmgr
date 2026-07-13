@@ -53,6 +53,21 @@ func TestReconcileScheduler_round(t *testing.T) {
 		}
 	})
 
+	t.Run("claims the lease with a ttl of interval plus the clock-skew margin", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ledger := NewMockvmLedger(ctrl)
+		const interval = 20 * time.Second
+		ledger.EXPECT().ClaimTick(gomock.Any(), gomock.Any(), gomock.Any(), interval+reconcileTickLeaseMargin).Return(false, nil)
+
+		s := newReconcileScheduler(context.Background(), ledger, interval, func(context.Context, probeTick) (bool, error) {
+			t.Fatal("run must not be called when the round loses the lease claim")
+			return false, nil
+		})
+		defer s.StopAll()
+		s.round(context.Background())
+	})
+
 	t.Run("a record whose arn can't be parsed into an image name is skipped, not passed to run", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
@@ -77,8 +92,6 @@ func TestReconcileScheduler_round(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ledger := NewMockvmLedger(ctrl)
 		ledger.EXPECT().ClaimTick(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil)
-		// No ScanAll expectation: gomock fails the test if a round that lost
-		// the lease claim scans the ledger at all.
 
 		run := func(context.Context, probeTick) (bool, error) {
 			t.Fatal("run must not be called when the round loses the lease claim")
@@ -164,8 +177,6 @@ func TestReconcileScheduler_StartStop(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		ledger := NewMockvmLedger(ctrl)
-		// No expectation on ledger at all: gomock fails the test if Start or
-		// Stop consult or mutate the ledger.
 
 		s := newReconcileScheduler(context.Background(), ledger, time.Hour, func(context.Context, probeTick) (bool, error) { return false, nil })
 		defer s.StopAll()

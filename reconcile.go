@@ -106,7 +106,7 @@ func (s *reconcileScheduler) round(ctx context.Context) {
 		return
 	}
 	if !won {
-		slog.DebugContext(ctx, "reconcile: lost tick lease to another owner this round, skipping")
+		slog.InfoContext(ctx, "reconcile: lost tick lease to another owner this round, skipping")
 		return
 	}
 
@@ -115,6 +115,7 @@ func (s *reconcileScheduler) round(ctx context.Context) {
 		slog.ErrorContext(ctx, "reconcile: scan all vm records failed", "error", err)
 		return
 	}
+	slog.InfoContext(ctx, "reconcile: won tick lease, reconciling scanned records", "record_count", len(recs))
 
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(reconcileConcurrency)
@@ -132,7 +133,7 @@ func (s *reconcileScheduler) round(ctx context.Context) {
 			return nil
 		})
 	}
-	_ = g.Wait() // every error is already logged per-tick above; g.Wait's own error is always nil
+	_ = g.Wait()
 }
 
 // Start implements probeScheduler. A no-op: see reconcileScheduler's own
