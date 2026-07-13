@@ -355,7 +355,9 @@ func (s *dynamoVMLedger) SetState(ctx context.Context, imageArn, microvmID, stat
 // Get implements vmLedger.
 func (s *dynamoVMLedger) Get(ctx context.Context, imageArn, microvmID string) (vmRecord, bool, error) {
 	var rec vmRecord
-	err := s.table.Get(attrPK, imagePK(imageArn)).Range(attrSK, dynamo.Equal, vmSK(microvmID)).One(ctx, &rec)
+	err := s.table.Get(attrPK, imagePK(imageArn)).Range(attrSK, dynamo.Equal, vmSK(microvmID)).
+		Consistent(true).
+		One(ctx, &rec)
 	if errors.Is(err, dynamo.ErrNotFound) {
 		return vmRecord{}, false, nil
 	}
