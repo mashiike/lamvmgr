@@ -66,25 +66,26 @@ type LifecycleConfig struct {
 	// falling back to 1.
 	MaxConcurrency int32 `lamvmgrtag:"max-concurrency" name:"max-concurrency" default:"10000" help:"Maximum number of MicroVMs concurrently executing a request for this image; exceeding it returns 429 (Lambda's Reserved Concurrency semantics, no queueing). Values below 1 — including from an AWS-tag override — are treated as 1, with a warning." env:"MAX_CONCURRENCY"`
 
-	// DrainHeadroom is Tier 1 placement's remaining-lifetime guard: an idle
-	// MicroVM is only reused (see acquireMicrovm) if its remaining lifetime
-	// before microvmMaxLifetimeSeconds is at least this long, so a reused
+	// DrainHeadroom is MicroVM Selection Tier 1 placement's
+	// remaining-lifetime guard: an idle MicroVM is only reused (see
+	// acquireMicrovm) if its remaining lifetime before
+	// microvmMaxLifetimeSeconds is at least this long, so a reused
 	// MicroVM isn't handed a request it can't finish before AWS's own 8-hour
 	// cap terminates it out from under it. An idle MicroVM failing this
 	// guard is left for runProbeTick to terminate instead. NewApp guarantees
 	// this is never nil, the same as AuthTokenTTL/IdleTimeout.
-	DrainHeadroom *time.Duration `lamvmgrtag:"drain-headroom" name:"drain-headroom" default:"10m" help:"Minimum remaining lifetime (before the platform's 8-hour cap) an idle MicroVM must have to be reused by Tier 1 placement; otherwise it is left for idle-timeout termination." env:"DRAIN_HEADROOM"`
+	DrainHeadroom *time.Duration `lamvmgrtag:"drain-headroom" name:"drain-headroom" default:"10m" help:"Minimum remaining lifetime (before the platform's 8-hour cap) an idle MicroVM must have to be reused by MicroVM Selection Tier 1 placement; otherwise it is left for idle-timeout termination." env:"DRAIN_HEADROOM"`
 
 	// SuspendMax is the maximum duration an idle MicroVM may stay Suspended
 	// before buildIdlePolicy's native SuspendedDurationSeconds safety valve
 	// reclaims it. 0 (the default) disables the suspend stage entirely: an
 	// idle MicroVM that has earned exit (see idleShouldTerminate) always goes
 	// straight to Terminated instead of Suspended (see retireIdle), and
-	// acquireSuspendedMicrovm's Tier 2 placement never participates for this
-	// image. Once positive, suspend-max overrun recovery is delegated
-	// entirely to AWS's own native idle policy (see buildIdlePolicy) —
-	// lamvmgr itself never issues TerminateMicrovm against a MicroVM it
-	// suspended. NewApp guarantees this is never nil, the same as
+	// acquireSuspendedMicrovm's MicroVM Selection Tier 2 placement never
+	// participates for this image. Once positive, suspend-max overrun
+	// recovery is delegated entirely to AWS's own native idle policy (see
+	// buildIdlePolicy) — lamvmgr itself never issues TerminateMicrovm
+	// against a MicroVM it suspended. NewApp guarantees this is never nil, the same as
 	// AuthTokenTTL/IdleTimeout/DrainHeadroom.
 	SuspendMax *time.Duration `lamvmgrtag:"suspend-max" name:"suspend-max" default:"0" help:"Maximum duration an idle MicroVM may stay Suspended before AWS's own native idle policy reclaims it; 0 (default) disables the suspend stage entirely (idle MicroVMs are terminated instead)." env:"SUSPEND_MAX"`
 }

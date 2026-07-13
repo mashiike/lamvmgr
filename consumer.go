@@ -36,9 +36,9 @@ type probeScheduler interface {
 	// always tears the schedule down fully rather than disabling it: a
 	// disabled schedule never fires again, which loses the tick that detects a
 	// native terminate and reconciles the ledger. A MicroVM later resumed by
-	// Tier 2 placement gets a fresh schedule from resumeMicrovm's
-	// startProbingIfConfigured, so a full teardown never leaves state a later
-	// Start depends on.
+	// MicroVM Selection Tier 2 placement gets a fresh schedule from
+	// resumeMicrovm's startProbingIfConfigured, so a full teardown never
+	// leaves state a later Start depends on.
 	Stop(ctx context.Context, microvmID string) error
 
 	// StopAll cancels every locally-tracked background worker (App.Run
@@ -85,14 +85,15 @@ func lifecycleManaged(cfg *LifecycleConfig) bool {
 //     stopProbing).
 //   - SUSPENDED: left alone unconditionally. A legitimate suspend
 //     (RemakePlan's T6, via claimAndSuspendIdle) is already reflected in the
-//     ledger and recovers via Tier 2 placement (acquireSuspendedMicrovm) or
-//     the ledger's TTL. An orphan (AWS's own native idle policy safety valve
-//     — see buildIdlePolicy — suspended a MicroVM lamvmgr never intended to
-//     keep tracking) is reclaimed by native's own SuspendedDurationSeconds,
-//     which eventually terminates it — the next tick's GetMicrovm then
-//     observes TERMINATED or a ResourceNotFoundException and reconciles it
-//     via stopProbing above. Never terminated directly from here: doing so
-//     used to race with a Tier 2 resume in flight for the same MicroVM.
+//     ledger and recovers via MicroVM Selection Tier 2 placement
+//     (acquireSuspendedMicrovm) or the ledger's TTL. An orphan (AWS's own
+//     native idle policy safety valve — see buildIdlePolicy — suspended a
+//     MicroVM lamvmgr never intended to keep tracking) is reclaimed by
+//     native's own SuspendedDurationSeconds, which eventually terminates it
+//     — the next tick's GetMicrovm then observes TERMINATED or a
+//     ResourceNotFoundException and reconciles it via stopProbing above.
+//     Never terminated directly from here: doing so used to race with a
+//     MicroVM Selection Tier 2 resume in flight for the same MicroVM.
 //   - PENDING/SUSPENDING/TERMINATING (transient): neither reconciled nor
 //     evaluated for idle-timeout this tick; the next tick re-checks.
 //   - RUNNING: proceeds to idle-timeout evaluation, branching on whether
@@ -316,8 +317,8 @@ func (a *App) claimAndTerminate(ctx context.Context, imageArn, microvmID string,
 // AWS's native idle policy already reclaimed, with no tick left to observe it
 // (see claimAndSuspendIdle) — is reaped by DynamoDB TTL near the end of its
 // real life instead of lingering to the 8h microvmMaxLifetimeSeconds cap. The
-// margin keeps the record available a little past the window so a Tier 2
-// resume racing the boundary still finds it.
+// margin keeps the record available a little past the window so a MicroVM
+// Selection Tier 2 resume racing the boundary still finds it.
 const suspendedRecordTTLMargin = 15 * time.Minute
 
 // claimAndSuspendIdle is retireIdle's idle-timeout suspend path (RemakePlan's
@@ -327,16 +328,18 @@ const suspendedRecordTTLMargin = 15 * time.Minute
 // vmLedger.ClaimIdleForSuspend's exclusive claim on microvmID's record (still
 // vmStateIdle at expectedVersion) must succeed before SuspendMicrovm is ever
 // issued. A concurrent acquireIdleMicrovm that already claimed the same
-// MicroVM for Tier 1 reuse (bumping its version) wins that race every time:
-// this call then just backs off (stopped=false, err=nil) rather than
-// suspending a MicroVM a fresh request now depends on. expiresAt is retireIdle's
-// shortened ExpiresAt for the record (see suspendedRecordTTLMargin), passed
-// straight through to vmLedger.ClaimIdleForSuspend.
+// MicroVM for MicroVM Selection Tier 1 reuse (bumping its version) wins that
+// race every time: this call then just backs off (stopped=false, err=nil)
+// rather than suspending a MicroVM a fresh request now depends on.
+// expiresAt is retireIdle's shortened ExpiresAt for the record (see
+// suspendedRecordTTLMargin), passed straight through to
+// vmLedger.ClaimIdleForSuspend.
 //
 // Unlike ClaimForTermination's conditional Delete, a successful claim
 // here transitions the ledger record to vmStateSuspended in place rather
-// than removing it, so Tier 2 placement (acquireSuspendedMicrovm) can find it
-// later. The existing decision to always delete this MicroVM's schedule on
+// than removing it, so MicroVM Selection Tier 2 placement
+// (acquireSuspendedMicrovm) can find it later. The existing decision to
+// always delete this MicroVM's schedule on
 // suspend (see probeScheduler.Stop) still holds: recovery from
 // cfg.SuspendMax overrun is delegated entirely to AWS's own native idle
 // policy (see buildIdlePolicy, RemakePlan's T8 and §4), not to a further

@@ -31,8 +31,8 @@ const reconcileTickLeaseMargin = 30 * time.Second
 // truth, rather than a goroutine owned by whichever process happened to
 // launch a given MicroVM. That per-VM-goroutine model (localProbeScheduler,
 // which this replaces) is what let a tick go orphaned when its owning task
-// died mid-deployment, leaving a stale ledger record for Tier 1 placement
-// to claim and fail against.
+// died mid-deployment, leaving a stale ledger record for MicroVM Selection
+// Tier 1 placement to claim and fail against.
 //
 // Duplicate ticks across processes racing for the same round are expected
 // and harmless: run's own claim-before-act invariants (TransitionState,
@@ -43,9 +43,9 @@ const reconcileTickLeaseMargin = 30 * time.Second
 // Start and Stop are no-ops: unlike eventBridgeProbeScheduler, this type
 // never tracks per-VM state — a freshly Registered vmRecord is already
 // reconcile-visible on the very next round via ScanAll, and a record that
-// stops existing or transitions away simply stops appearing in it. Tier 1
-// reuse needs no special case either, for the same reason: every ledger
-// record is swept every round regardless of who placed it or when. Only
+// stops existing or transitions away simply stops appearing in it. MicroVM
+// Selection Tier 1 reuse needs no special case either, for the same
+// reason: every ledger record is swept every round regardless of who placed it or when. Only
 // StopAll does anything: it cancels the loop goroutine
 // newReconcileScheduler started.
 type reconcileScheduler struct {

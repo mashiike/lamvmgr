@@ -94,10 +94,11 @@ var errVMRecordConflict = errors.New("vm record was concurrently modified")
 // vmLedger.AcquireSuspended, and vmLedger.TransitionState when the record's
 // required State/Version
 // condition no longer holds at write time: a concurrent caller already
-// claimed the same MicroVM first. Tier 1 placement (AcquireIdle), the
-// idle-timeout terminate path (ClaimForTermination), and the idle-timeout
-// suspend path (ClaimIdleForSuspend) all race for the same vmStateIdle record
-// by design; Tier 2 placement (AcquireSuspended) races against a concurrent
+// claimed the same MicroVM first. MicroVM Selection Tier 1 placement
+// (AcquireIdle), the idle-timeout terminate path (ClaimForTermination), and
+// the idle-timeout suspend path (ClaimIdleForSuspend) all race for the same
+// vmStateIdle record by design; MicroVM Selection Tier 2 placement
+// (AcquireSuspended) races against a concurrent
 // AcquireSuspended for the same vmStateSuspended record. This is how the
 // loser finds out in each case.
 var errVMRecordClaimLost = errors.New("vm record claim lost to a concurrent caller")
@@ -145,8 +146,9 @@ type vmLedger interface {
 	// count of MicroVMs currently counted against
 	// LifecycleConfig.MaxConcurrency (those in vmStateProvisioning or
 	// vmStateActive; vmStateIdle MicroVMs are warm but not executing a
-	// request, so they don't count) and Tier 1/Tier 2 placement's candidate
-	// search over vmStateIdle/vmStateSuspended records. Uses a strongly
+	// request, so they don't count) and MicroVM Selection Tier
+	// 1/MicroVM Selection Tier 2 placement's candidate search over
+	// vmStateIdle/vmStateSuspended records. Uses a strongly
 	// consistent read so a Register, AcquireIdle, ClaimIdleForSuspend,
 	// AcquireSuspended, or SetState written by a concurrent request is never
 	// missed — an eventually consistent read could under-count in-flight
@@ -163,9 +165,10 @@ type vmLedger interface {
 	// or "pick it up next round" instead of an under-count.
 	ScanAll(ctx context.Context) ([]vmRecord, error)
 
-	// AcquireIdle attempts Tier 1 placement's exclusive claim over
-	// microvmID's vmRecord: transitions it from vmStateIdle to vmStateActive,
-	// bumping Version, only if it is still vmStateIdle at expectedVersion.
+	// AcquireIdle attempts MicroVM Selection Tier 1 placement's exclusive
+	// claim over microvmID's vmRecord: transitions it from vmStateIdle to
+	// vmStateActive, bumping Version, only if it is still vmStateIdle at
+	// expectedVersion.
 	// LastActivity is set to now, marking the moment this MicroVM started
 	// serving its next request. Returns errVMRecordClaimLost if the
 	// condition no longer holds — a concurrent AcquireIdle or
@@ -194,15 +197,16 @@ type vmLedger interface {
 	// reaped by DynamoDB TTL close to the end of its real life instead of
 	// lingering to the 8h microvmMaxLifetimeSeconds cap. Returns
 	// errVMRecordClaimLost if the condition no longer holds — a concurrent
-	// AcquireIdle already claimed this MicroVM for Tier 1 reuse — in which
-	// case the caller must not suspend it.
+	// AcquireIdle already claimed this MicroVM for MicroVM Selection Tier 1
+	// reuse — in which case the caller must not suspend it.
 	ClaimIdleForSuspend(ctx context.Context, imageArn, microvmID, expectedVersion string, expiresAt int64) error
 
-	// AcquireSuspended attempts Tier 2 placement's exclusive claim over
-	// microvmID's vmRecord: transitions it from vmStateSuspended to
-	// vmStateActive, bumping Version, only if it is still vmStateSuspended at
-	// expectedVersion. LastActivity is set to now, marking the moment this
-	// MicroVM started serving its next request. Also restores the record's
+	// AcquireSuspended attempts MicroVM Selection Tier 2 placement's
+	// exclusive claim over microvmID's vmRecord: transitions it from
+	// vmStateSuspended to vmStateActive, bumping Version, only if it is
+	// still vmStateSuspended at expectedVersion. LastActivity is set to
+	// now, marking the moment this MicroVM started serving its next
+	// request. Also restores the record's
 	// ExpiresAt to expiresAt, undoing ClaimIdleForSuspend's shortened suspend-
 	// window TTL — this MicroVM is active again, so its record must outlive
 	// it at least as long as microvmMaxLifetimeSeconds does, or DynamoDB TTL

@@ -93,7 +93,7 @@ curl -H "X-Forwarded-Host: <image>.lamvmgr.test" http://localhost:8080/
 ## Lifecycle
 
 - **1 MicroVM = 同時接続1**。Lambdaの実行環境と同じモデルで、Busyな MicroVMが他のリクエストと相乗りすることはありません。Busy中に新しいリクエストが来ると新しいMicroVMがRunされます。
-- Placementは順に **Tier 1**: idleなMicroVMの再利用(~0秒) → **Tier 2**: suspendされたMicroVMのresume(~1秒、`suspend-max > 0`のimageのみ) → **Tier 3**: 新規Run(~2秒)、の順で試みます。
+- Placementは順に **MicroVM Selection Tier 1**: idleなMicroVMの再利用(~0秒) → **MicroVM Selection Tier 2**: suspendされたMicroVMのresume(~1秒、`suspend-max > 0`のimageのみ) → **MicroVM Selection Tier 3**: 新規Run(~2秒)、の順で試みます。
 - **probe-drivenとprobe-lessの違い**: `probe`が設定されている場合、lamvmgrは定期的にそのパスを呼んでBusy/Healthy(idle)を判定します。未設定(probe-less)の場合、レスポンスを返した時点で即idleと判断し、そのまま退役させます — これはフォールバックではなく正式にサポートされた恒久的なモードです。
 - **`trigger`**(デフォルト`none`)は、来たHTTPリクエストがそのimageに到達できるかどうかを決めるゲートです。明示的に`trigger=http`をタグ付けしたimageだけがプロキシから到達可能になり、未設定・不正な値は安全側の`none`(404)にフォールバックします。
 
