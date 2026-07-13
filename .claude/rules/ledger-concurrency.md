@@ -27,6 +27,10 @@ paths:
 
 デフォルト 20 分は「Lambda の最大実行時間 15 分を余裕を持って超える」ことを根拠に選ばれている。将来 Fargate 等 Lambda 以外のランタイムでこのタイムアウトを流用する場合、この根拠(15 分実行上限)は成立しないため値を見直すこと。
 
+## `Get` は強整合読み取りが必須(`.Consistent(true)`を外さない)
+
+`Get` は「version を読んで、それを `expectedVersion` として直後に条件付き書き込みに渡す」呼び出し側パターン(`SetState`→`Get`→`TransitionState` 等)の起点になる。結果整合性のままだと、自分自身が直前に書いた `SetState` の結果が `Get` にまだ反映されておらず、古い version を掴んで次の条件付き書き込みが「他の呼び出し側に負けた」と誤判定することがある(2026-07-13、CI で `TestDynamoVMLedger_TransitionState` が1回だけ flaky に失敗した実例)。`List` を強整合にしている理由([設計ドキュメント](../../docs/ja/design.md)参照)と同根の要求のため、`Get` も揃えて `.Consistent(true)` を維持すること。
+
 ## `ExpiresAt` は suspend/resume で短縮・復元される(TTL 早期回収の罠)
 
 Suspended レコードの `ExpiresAt` は suspend 窓まで短縮され、`AcquireSuspended`(MicroVM Selection Tier 2 resume 成功時)が `CreatedAt + 8h` へ復元する。新しい resume 経路やレコード復元処理(`Restore` 等)を書くときにこの復元を忘れると、実際には resume 済みで生きている MicroVM の台帳レコードが DynamoDB TTL で早期に削除され、8 時間の本来の寿命より先に「消えた」ことになる。
