@@ -1832,7 +1832,7 @@ func TestImageConfigCache_Get(t *testing.T) {
 		}, nil).Times(1)
 
 		base := &LifecycleConfig{AuthTokenTTL: durationPtr(15 * time.Minute)}
-		cache := newImageConfigCache(client, base, "lamvmgr:", time.Hour)
+		cache := newImageConfigCache(client, base, "lamvmgr:", time.Hour, time.Hour)
 
 		cfg1, arn1, err := cache.Get(context.Background(), "api")
 		if err != nil {
@@ -1871,7 +1871,7 @@ func TestImageConfigCache_Get(t *testing.T) {
 		}, nil).Times(2)
 
 		base := &LifecycleConfig{AuthTokenTTL: durationPtr(15 * time.Minute)}
-		cache := newImageConfigCache(client, base, "lamvmgr:", 0)
+		cache := newImageConfigCache(client, base, "lamvmgr:", 0, 0)
 
 		if _, _, err := cache.Get(context.Background(), "api"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -1887,20 +1887,20 @@ func TestImageConfigCache_Get(t *testing.T) {
 		client := NewMockLambdaMicrovmClient(ctrl)
 		client.EXPECT().ListMicrovmImages(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.ListMicrovmImagesOutput{}, nil)
 
-		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", time.Hour)
+		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", time.Hour, time.Hour)
 		_, _, err := cache.Get(context.Background(), "missing")
 		if !errors.Is(err, ErrImageNotFound) {
 			t.Fatalf("error = %v, want ErrImageNotFound", err)
 		}
 	})
 
-	t.Run("ErrImageNotFound is also cached within ttl and not refetched", func(t *testing.T) {
+	t.Run("ErrImageNotFound is also cached within notFoundTTL and not refetched", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		client := NewMockLambdaMicrovmClient(ctrl)
 		client.EXPECT().ListMicrovmImages(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.ListMicrovmImagesOutput{}, nil).Times(1)
 
-		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", time.Hour)
+		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", time.Hour, time.Hour)
 		_, _, err1 := cache.Get(context.Background(), "missing")
 		if !errors.Is(err1, ErrImageNotFound) {
 			t.Fatalf("error = %v, want ErrImageNotFound", err1)
@@ -1926,7 +1926,7 @@ func TestImageConfigCache_Get(t *testing.T) {
 			Tags: map[string]string{},
 		}, nil).Times(1)
 
-		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", time.Hour)
+		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", time.Hour, time.Hour)
 		_, _, err1 := cache.Get(context.Background(), "api")
 		if !errors.Is(err1, transientErr) {
 			t.Fatalf("error = %v, want wrapped %v", err1, transientErr)
@@ -1949,7 +1949,7 @@ func TestImageConfigCache_Get(t *testing.T) {
 		client := NewMockLambdaMicrovmClient(ctrl)
 		client.EXPECT().ListMicrovmImages(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.ListMicrovmImagesOutput{}, nil).AnyTimes()
 
-		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", time.Hour)
+		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", time.Hour, time.Hour)
 		cache.maxEntries = 2
 
 		for _, name := range []string{"one", "two", "three"} {
@@ -1989,7 +1989,7 @@ func TestImageConfigCache_Get(t *testing.T) {
 			SuspendMax:    durationPtr(0),
 			AuthTokenTTL:  durationPtr(15 * time.Minute),
 		}
-		cache := newImageConfigCache(client, base, "lamvmgr:", time.Hour)
+		cache := newImageConfigCache(client, base, "lamvmgr:", time.Hour, time.Hour)
 
 		cfg, _, err := cache.Get(context.Background(), "api")
 		if err != nil {
@@ -2023,7 +2023,7 @@ func TestImageConfigCache_Get(t *testing.T) {
 			IdleTimeout:  durationPtr(-2 * time.Minute),
 			AuthTokenTTL: durationPtr(15 * time.Minute),
 		}
-		cache := newImageConfigCache(client, base, "lamvmgr:", time.Hour)
+		cache := newImageConfigCache(client, base, "lamvmgr:", time.Hour, time.Hour)
 
 		cfg, _, err := cache.Get(context.Background(), "api")
 		if err != nil {
@@ -2034,6 +2034,101 @@ func TestImageConfigCache_Get(t *testing.T) {
 		}
 		if *base.IdleTimeout != -2*time.Minute {
 			t.Errorf("base.IdleTimeout was mutated: %v, want unchanged -2m", *base.IdleTimeout)
+		}
+	})
+}
+
+// TestImageConfigCache_Get_NotFoundTTL covers notFoundTTL as a TTL
+// independent of ttl: an ErrImageNotFound result ages out on its own
+// schedule, while a resolved result keeps aging out on ttl regardless of
+// how notFoundTTL compares to it.
+func TestImageConfigCache_Get_NotFoundTTL(t *testing.T) {
+	t.Parallel()
+
+	t.Run("NotFound is not re-resolved within notFoundTTL", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().ListMicrovmImages(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.ListMicrovmImagesOutput{}, nil).Times(1)
+
+		now := time.Unix(0, 0)
+		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", time.Hour, 10*time.Second)
+		cache.now = func() time.Time { return now }
+
+		if _, _, err := cache.Get(context.Background(), "missing"); !errors.Is(err, ErrImageNotFound) {
+			t.Fatalf("error = %v, want ErrImageNotFound", err)
+		}
+
+		now = now.Add(5 * time.Second)
+		if _, _, err := cache.Get(context.Background(), "missing"); !errors.Is(err, ErrImageNotFound) {
+			t.Fatalf("error = %v, want ErrImageNotFound", err)
+		}
+	})
+
+	t.Run("NotFound is re-resolved once notFoundTTL has elapsed, picking up the image once it exists", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().ListMicrovmImages(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.ListMicrovmImagesOutput{}, nil).Times(1)
+		client.EXPECT().ListMicrovmImages(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.ListMicrovmImagesOutput{
+			Items: []types.MicrovmImageSummary{
+				{Name: aws.String("api"), ImageArn: aws.String("arn:api")},
+			},
+		}, nil).Times(1)
+		client.EXPECT().GetMicrovmImage(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.GetMicrovmImageOutput{
+			Tags: map[string]string{},
+		}, nil).Times(1)
+
+		now := time.Unix(0, 0)
+		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", time.Hour, 10*time.Second)
+		cache.now = func() time.Time { return now }
+
+		if _, _, err := cache.Get(context.Background(), "api"); !errors.Is(err, ErrImageNotFound) {
+			t.Fatalf("error = %v, want ErrImageNotFound", err)
+		}
+
+		now = now.Add(11 * time.Second)
+		cfg, imageArn, err := cache.Get(context.Background(), "api")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if imageArn != "arn:api" {
+			t.Errorf("imageArn = %q, want %q", imageArn, "arn:api")
+		}
+		if cfg == nil {
+			t.Error("expected a resolved config")
+		}
+	})
+
+	t.Run("a resolved config is not re-resolved past notFoundTTL, only past ttl", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().ListMicrovmImages(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.ListMicrovmImagesOutput{
+			Items: []types.MicrovmImageSummary{
+				{Name: aws.String("api"), ImageArn: aws.String("arn:api")},
+			},
+		}, nil).Times(1)
+		client.EXPECT().GetMicrovmImage(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.GetMicrovmImageOutput{
+			Tags: map[string]string{},
+		}, nil).Times(1)
+
+		now := time.Unix(0, 0)
+		cache := newImageConfigCache(client, &LifecycleConfig{}, "lamvmgr:", 10*time.Second, 2*time.Second)
+		cache.now = func() time.Time { return now }
+
+		cfg1, arn1, err := cache.Get(context.Background(), "api")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		now = now.Add(3 * time.Second)
+		cfg2, arn2, err := cache.Get(context.Background(), "api")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg2 != cfg1 || arn2 != arn1 {
+			t.Error("expected the resolved config to still be cached past notFoundTTL")
 		}
 	})
 }
@@ -2346,5 +2441,28 @@ func TestNewApp_errorsWithoutLedger(t *testing.T) {
 	}, client, nil, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
+	}
+}
+
+// TestNewApp_wiresConfigCacheTTLsIntoImageConfigCache guards against
+// ConfigCacheTTL and NotFoundCacheTTL, two adjacent same-typed
+// time.Duration arguments in the newImageConfigCache call inside NewApp,
+// being swapped: such a swap would still compile and would not be caught by
+// any test that doesn't check app.configs' fields directly.
+func TestNewApp_wiresConfigCacheTTLsIntoImageConfigCache(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	client := NewMockLambdaMicrovmClient(ctrl)
+	app := newTestApp(t, client, AppOptions{
+		ConfigCacheTTL:   7 * time.Minute,
+		NotFoundCacheTTL: 13 * time.Second,
+	})
+
+	if app.configs.ttl != 7*time.Minute {
+		t.Errorf("configs.ttl = %v, want %v", app.configs.ttl, 7*time.Minute)
+	}
+	if app.configs.notFoundTTL != 13*time.Second {
+		t.Errorf("configs.notFoundTTL = %v, want %v", app.configs.notFoundTTL, 13*time.Second)
 	}
 }

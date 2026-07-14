@@ -64,6 +64,7 @@ Configuration is two-layered: CLI flags/environment variables set deploy-wide de
 | `--default-suspend-max` | `LAMVMGR_DEFAULT_SUSPEND_MAX` | `0` | Maximum duration an idle MicroVM may stay Suspended; `0` disables the Suspended stage entirely. Per-image override: tag `lamvmgr:suspend-max` |
 | `--resource-tag-prefix` | `LAMVMGR_RESOURCE_TAG_PREFIX` | `lamvmgr:` | Prefix prepended to each per-image tag key |
 | `--config-cache-ttl` | `LAMVMGR_CONFIG_CACHE_TTL` | `5m` | How long a per-image `LifecycleConfig` resolved from AWS tags is cached before re-resolving |
+| `--not-found-cache-ttl` | `LAMVMGR_NOT_FOUND_CACHE_TTL` | `10s` | How long an image name that was not found is cached before re-resolving |
 | `--probe-interval` | `LAMVMGR_PROBE_INTERVAL` | `1m` | How often a probe-configured MicroVM is probed; on Lambda runtime, adjusted to the nearest value EventBridge Scheduler can drive |
 | `--scheduler-group-name` | `LAMVMGR_SCHEDULER_GROUP_NAME` | `lamvmgr` | EventBridge Scheduler schedule group for probe schedules |
 | `--scheduler-role-arn` | `LAMVMGR_SCHEDULER_ROLE_ARN` | *(unset)* | IAM role ARN EventBridge Scheduler assumes to invoke this function for probe ticks; required only if some image uses `probe` |
