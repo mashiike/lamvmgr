@@ -26,10 +26,14 @@ const recordTableTTLAttribute = "ExpiresAt"
 
 // vmState values for vmRecord.State: a MicroVM's lifecycle position from
 // launch to termination. There is no "terminated" state value — a record
-// passes through vmStateTerminating first (vmLedger.ClaimForTermination's
-// exclusive claim ahead of calling TerminateMicrovm), and only becomes
-// absent once that TerminateMicrovm call succeeds and the caller deletes it
-// (see claimAndTerminate). vmStateSuspended is only ever reached via
+// becomes absent by deletion, on one of two routes: a lamvmgr-driven
+// terminate passes through vmStateTerminating first
+// (vmLedger.ClaimForTermination's exclusive claim ahead of calling
+// TerminateMicrovm) and is deleted only once that call succeeds (see
+// claimAndTerminate); a MicroVM found already gone on the AWS side (native
+// idle policy or an external terminate got there first) has its record
+// deleted directly by the tick's reconciliation (see stopProbing), without
+// ever entering vmStateTerminating. vmStateSuspended is only ever reached via
 // vmLedger.ClaimIdleForSuspend (the idle-timeout suspend transition, idle ->
 // suspended), for an image whose LifecycleConfig.SuspendMax is positive.
 const (
@@ -150,7 +154,7 @@ type vmLedger interface {
 	// count of MicroVMs currently counted against
 	// LifecycleConfig.MaxConcurrency (those in vmStateProvisioning or
 	// vmStateActive; vmStateIdle MicroVMs are warm but not executing a
-	// request, so they don't count, and neither does vmStateTerminating — a
+	// request, so they don't count, and neither does vmStateTerminating, a
 	// MicroVM already claimed for termination) and MicroVM Selection Tier
 	// 1/MicroVM Selection Tier 2 placement's candidate search over
 	// vmStateIdle/vmStateSuspended records. Uses a strongly
