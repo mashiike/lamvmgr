@@ -797,16 +797,22 @@ func TestDynamoVMLedger_ClaimForTermination(t *testing.T) {
 		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
 			t.Fatalf("set state idle: %v", err)
 		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
+		rec, ok, err := ledger.Get(ctx, imageArn, microvmID)
 		if err != nil {
 			t.Fatalf("get: %v", err)
+		}
+		if !ok {
+			t.Fatal("get: ok = false, want true")
 		}
 		if err := ledger.ClaimForTermination(ctx, imageArn, microvmID, vmStateIdle, rec.Version); err != nil {
 			t.Fatalf("claim idle for termination: %v", err)
 		}
-		terminating, _, err := ledger.Get(ctx, imageArn, microvmID)
+		terminating, ok, err := ledger.Get(ctx, imageArn, microvmID)
 		if err != nil {
 			t.Fatalf("get after first claim: %v", err)
+		}
+		if !ok {
+			t.Fatal("get after first claim: ok = false, want true")
 		}
 
 		// A later tick that re-discovers this vmStateTerminating record (see
