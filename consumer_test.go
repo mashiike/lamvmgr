@@ -1072,6 +1072,46 @@ func TestApp_RunProbeTick(t *testing.T) {
 		}
 	})
 
+	t.Run("probe-less tick: idleのclaim・Terminate成功後にDeleteが失敗してもprober.Stopは呼ばれstopped=trueを返す", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().ListMicrovmImages(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.ListMicrovmImagesOutput{
+			Items: []types.MicrovmImageSummary{{Name: aws.String("api"), ImageArn: aws.String("arn:api")}},
+		}, nil)
+		client.EXPECT().GetMicrovmImage(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.GetMicrovmImageOutput{
+			Tags: map[string]string{"lamvmgr:idle-timeout": "1s"},
+		}, nil)
+		client.EXPECT().GetMicrovm(gomock.Any(), &lambdamicrovms.GetMicrovmInput{MicrovmIdentifier: aws.String("vm-1")}).Return(&lambdamicrovms.GetMicrovmOutput{
+			State: types.MicrovmStateRunning,
+		}, nil)
+		client.EXPECT().TerminateMicrovm(gomock.Any(), &lambdamicrovms.TerminateMicrovmInput{MicrovmIdentifier: aws.String("vm-1")}).Return(&lambdamicrovms.TerminateMicrovmOutput{}, nil)
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{
+			State:        vmStateIdle,
+			LastActivity: time.Now().Add(-time.Hour),
+			CreatedAt:    time.Now(),
+			Version:      "v4",
+		}, true, nil).Times(2)
+		ledger.EXPECT().ClaimForTermination(gomock.Any(), "arn:api", "vm-1", vmStateIdle, "v4").Return(nil)
+		ledger.EXPECT().Delete(gomock.Any(), "arn:api", "vm-1").Return(errors.New("boom"))
+		prober := NewMockprobeScheduler(ctrl)
+		prober.EXPECT().Stop(gomock.Any(), "vm-1").Return(nil)
+
+		app := newTestApp(t, client, AppOptions{ResourceTagPrefix: "lamvmgr:"})
+		app.ledger = ledger
+		app.prober = prober
+
+		stopped, err := app.runProbeTick(context.Background(), probeTick{ImageName: "api", MicrovmID: "vm-1"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !stopped {
+			t.Error("stopped = false, want true")
+		}
+	})
+
 	t.Run("probe-less tick: idleのclaim成功後にSuspendMicrovmが失敗するとerrorを返す", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)

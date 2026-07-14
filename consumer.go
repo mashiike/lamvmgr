@@ -323,7 +323,10 @@ func (a *App) retireIdle(ctx context.Context, imageArn, microvmID string, rec vm
 // call's own ClaimForTermination doesn't rule that out — either finds it
 // already gone (Delete is a no-op then) or claims and deletes it itself,
 // idempotently; only the probeScheduler entry is torn down afterward, not
-// the fuller stopProbing, whose own Delete call would be redundant.
+// the fuller stopProbing, whose own Delete call would be redundant. Like
+// stopProbing, this Delete failure is best-effort — logged, relying on
+// DynamoDB TTL to reap the record — so it never blocks the prober.Stop call
+// that follows.
 func (a *App) claimAndTerminate(ctx context.Context, imageArn, microvmID string, rec vmRecord, logMsg string, logArgs ...any) (stopped bool, err error) {
 	if err := a.ledger.ClaimForTermination(ctx, imageArn, microvmID, rec.State, rec.Version); err != nil {
 		if errors.Is(err, errVMRecordClaimLost) {
@@ -341,7 +344,7 @@ func (a *App) claimAndTerminate(ctx context.Context, imageArn, microvmID string,
 	slog.InfoContext(ctx, logMsg, append([]any{"microvm_id", microvmID}, logArgs...)...)
 
 	if err := a.ledger.Delete(ctx, imageArn, microvmID); err != nil {
-		return false, fmt.Errorf("delete vm record for %s after terminate: %w", microvmID, err)
+		slog.WarnContext(ctx, "delete vm record failed, relying on DynamoDB TTL to clean it up", "microvm_id", microvmID, "error", err)
 	}
 	if err := a.prober.Stop(ctx, microvmID); err != nil {
 		return false, fmt.Errorf("stop prober for %s: %w", microvmID, err)
