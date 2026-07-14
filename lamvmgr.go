@@ -386,7 +386,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				a.finishProbeLessRequest(cleanupCtx, imageArn, microvmID, cfg, backendFailed)
 				return
 			}
-			a.deleteVMRecord(cleanupCtx, imageArn, microvmID)
+			a.terminateFailedAcquisition(cleanupCtx, imageArn, microvmID)
 		}()
 	}
 
@@ -430,21 +430,71 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // doc comment) terminates the MicroVM immediately, matching lamvmgr's
 // pre-idle-standby behavior; a MicroVM whose backend just failed must not be
 // handed back to MicroVM Selection Tier 1 placement (see acquireIdleMicrovm)
-// for a future request to fail against again. Otherwise the MicroVM is
-// marked vmStateIdle instead: it stays RUNNING as a MicroVM Selection Tier 1
-// placement candidate until
-// runProbeTick's probe-less idle-timeout evaluation terminates it.
+// for a future request to fail against again. That immediate termination
+// goes through claimAndTerminate — the same claim-before-act path
+// runProbeTick's terminate cases use — rather than an unconditional
+// terminate-then-delete: a MicroVM whose TerminateMicrovm call fails must
+// stay tracked in the ledger (as vmStateTerminating) instead of the record
+// vanishing while the MicroVM keeps running untracked. Who retries depends
+// on the image: for a lifecycle-managed image (the backendFailed case here)
+// the next tick routes the record back into claimAndTerminate, but a
+// one-shot image (IdleTimeout <= 0) has no tick at all — runProbeTick skips
+// !lifecycleManaged records — so its terminating record just sits inert
+// (never counted by MaxConcurrency, never a placement candidate) until the
+// ledger TTL reclaims it, with the MicroVM itself reclaimed by the native
+// IdlePolicy. That same tick-less gap means a one-shot image's ledger.Get
+// call above failing outright leaves nothing to notice the record stuck at
+// vmStateActive until the 8h TTL, still counted by MaxConcurrency long after
+// the MicroVM itself is gone; since a one-shot image's active record has no
+// concurrent claimant (placement only ever targets idle/suspended records),
+// this case instead falls back to an unconditional terminateMicrovm plus
+// deleteVMRecord, skipping claim-before-act altogether. A lifecycle-managed
+// image's backendFailed case hitting the same Get failure has no such
+// urgency — its next tick's stale-active auto-release is the backstop — so
+// it just logs and returns as before. Otherwise the MicroVM is moved to
+// vmStateIdle instead — but only from vmStateActive, and via TransitionState
+// rather than SetState:
+// SetState overwrites State unconditionally (see its own doc comment) and
+// would revive a record a concurrent runProbeTick stale-active auto-release
+// has already claimed into vmStateTerminating during this request's
+// in-flight window (autoReleaseTimeout, consumer.go), handing an
+// already-terminating MicroVM back out as a MicroVM Selection Tier 1
+// placement candidate. TransitionState's own fromState/expectedVersion
+// condition makes this a no-op instead once terminating.
 //
 // ctx is expected to already be a context.WithoutCancel of the original
 // request context (see ServeHTTP's defer): a client disconnecting right
 // after the response finishes must not cancel this disposition either way.
 func (a *App) finishProbeLessRequest(ctx context.Context, imageArn, microvmID string, cfg *LifecycleConfig, backendFailed bool) {
 	if *cfg.IdleTimeout <= 0 || backendFailed {
-		a.terminateMicrovm(ctx, microvmID)
-		a.deleteVMRecord(ctx, imageArn, microvmID)
+		rec, ok, err := a.ledger.Get(ctx, imageArn, microvmID)
+		if err != nil {
+			if *cfg.IdleTimeout <= 0 {
+				a.terminateMicrovm(ctx, microvmID)
+				a.deleteVMRecord(ctx, imageArn, microvmID)
+			} else {
+				slog.WarnContext(ctx, "get vm record for probe-less termination failed", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
+			}
+			return
+		}
+		if !ok {
+			return
+		}
+		if _, err := a.claimAndTerminate(ctx, imageArn, microvmID, rec, "probe-less request finished: terminated microvm"); err != nil {
+			slog.WarnContext(ctx, "terminate microvm after probe-less request failed", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
+		}
 		return
 	}
-	if err := a.ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", time.Now()); err != nil {
+
+	rec, ok, err := a.ledger.Get(ctx, imageArn, microvmID)
+	if err != nil {
+		slog.WarnContext(ctx, "get vm record for probe-less idle transition failed, relying on native idle policy and dynamodb ttl to clean it up", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
+		return
+	}
+	if !ok || rec.State != vmStateActive {
+		return
+	}
+	if err := a.ledger.TransitionState(ctx, imageArn, microvmID, vmStateActive, vmStateIdle, rec.Version, time.Now()); err != nil && !errors.Is(err, errVMRecordClaimLost) {
 		slog.WarnContext(ctx, "set microvm idle failed, relying on native idle policy and dynamodb ttl to clean it up", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
 	}
 }
@@ -507,6 +557,32 @@ func (a *App) terminateMicrovm(ctx context.Context, microvmID string) {
 func (a *App) deleteVMRecord(ctx context.Context, imageArn, microvmID string) {
 	if err := a.ledger.Delete(ctx, imageArn, microvmID); err != nil {
 		slog.WarnContext(ctx, "delete vm record failed", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
+	}
+}
+
+// terminateFailedAcquisition cleans up a MicroVM already
+// Register/SetState-tracked in the ledger once something after acquisition
+// fails before it can ever be handed to a request: acquireMicrovm's
+// fresh-launch path (waitForRunning, SetState to vmStateActive, or
+// startProbingIfConfigured failing), and ServeHTTP's own post-acquire,
+// pre-proxy failures (createAuthToken, parseMicrovmEndpoint). Unlike
+// deleteVMRecord, it routes through claimAndTerminate so the MicroVM is
+// actually terminated on AWS's side too, not merely dropped from the ledger
+// while continuing to run untracked (the same hole
+// ClaimForTermination/vmStateTerminating closes for runProbeTick's own
+// terminate path). Best-effort: any failure is only logged, since the
+// caller already has its own acquisition error to return.
+func (a *App) terminateFailedAcquisition(ctx context.Context, imageArn, microvmID string) {
+	rec, ok, err := a.ledger.Get(ctx, imageArn, microvmID)
+	if err != nil {
+		slog.WarnContext(ctx, "get vm record for failed acquisition cleanup failed", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	if _, err := a.claimAndTerminate(ctx, imageArn, microvmID, rec, "acquire microvm: terminated microvm after acquisition failure"); err != nil {
+		slog.WarnContext(ctx, "terminate microvm after acquisition failure failed", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
 	}
 }
 
@@ -691,16 +767,16 @@ func (a *App) acquireMicrovm(ctx context.Context, imageName, imageArn string, cf
 
 	endpoint, err = a.waitForRunning(ctx, microvmID)
 	if err != nil {
-		a.deleteVMRecord(context.WithoutCancel(ctx), imageArn, microvmID)
+		a.terminateFailedAcquisition(context.WithoutCancel(ctx), imageArn, microvmID)
 		return "", "", err
 	}
 	slog.DebugContext(ctx, "microvm is running", "microvm_id", microvmID, "endpoint", endpoint)
 	if err := a.ledger.SetState(ctx, imageArn, microvmID, vmStateActive, endpoint, time.Now()); err != nil {
-		a.deleteVMRecord(context.WithoutCancel(ctx), imageArn, microvmID)
+		a.terminateFailedAcquisition(context.WithoutCancel(ctx), imageArn, microvmID)
 		return "", "", fmt.Errorf("set microvm %s active: %w", microvmID, err)
 	}
 	if err := a.startProbingIfConfigured(ctx, imageName, microvmID, cfg); err != nil {
-		a.deleteVMRecord(context.WithoutCancel(ctx), imageArn, microvmID)
+		a.terminateFailedAcquisition(context.WithoutCancel(ctx), imageArn, microvmID)
 		return "", "", err
 	}
 	return endpoint, microvmID, nil
@@ -929,10 +1005,15 @@ const nativeSuspendedDurationSeconds = 60
 // buildIdlePolicy converts cfg into a native RunMicrovmInput.IdlePolicy
 // safety valve, applied to every MicroVM regardless of whether cfg.Probe is
 // set. It exists for the case where lamvmgr itself dies or otherwise fails
-// to terminate a MicroVM it launched: while lamvmgr is alive, probe traffic
-// (or, for a probe-less image, ServeHTTP's synchronous terminate right after
-// proxying) resets AWS's own idle timer before this policy would ever fire,
-// so it's a fail-safe, not the primary terminate mechanism.
+// to retire a MicroVM it launched before this policy's own margin would
+// elapse: for a probe-configured image, probe traffic itself resets AWS's
+// own idle timer as long as lamvmgr keeps ticking; for a probe-less image,
+// lamvmgr's own idle-timeout eviction — ServeHTTP's synchronous terminate
+// right after proxying when IdleTimeout is 0 (finishProbeLessRequest), or
+// the idle-timeout tick's terminate/suspend otherwise (runProbeTick,
+// retireIdle) — always fires first, since MaxIdleDurationSeconds below is
+// derived from that same IdleTimeout with strictly more slack. So it's a
+// fail-safe, not the primary terminate mechanism.
 //
 // AutoResumeEnabled is always false: lamvmgr drives resume itself, explicitly,
 // via MicroVM Selection Tier 2 placement (see acquireSuspendedMicrovm) when a request arrives
@@ -950,11 +1031,10 @@ const nativeSuspendedDurationSeconds = 60
 // SuspendedDurationSeconds is cfg.SuspendMax, floored at
 // nativeSuspendedDurationSeconds (the API's own minimum for this field). For
 // an image with a positive SuspendMax, this is where suspend-stage overrun
-// recovery is delegated entirely to AWS's own native idle policy (see
-// RemakePlan's T8 and §4) — lamvmgr itself never issues TerminateMicrovm
-// against a MicroVM it suspended. cfg.SuspendMax 0 (the suspend-stage-disabled
-// default) collapses to the floor alone, matching this field's pre-suspend-
-// stage fixed behavior.
+// recovery is delegated entirely to AWS's own native idle policy — lamvmgr
+// itself never issues TerminateMicrovm against a MicroVM it suspended.
+// cfg.SuspendMax 0 (the suspend-stage-disabled default) collapses to the
+// floor alone, matching this field's pre-suspend-stage fixed behavior.
 //
 // cfg.IdleTimeout and cfg.SuspendMax are assumed non-nil, the same guarantee
 // createAuthToken relies on for AuthTokenTTL.

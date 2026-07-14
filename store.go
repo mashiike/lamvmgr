@@ -25,15 +25,23 @@ const (
 const recordTableTTLAttribute = "ExpiresAt"
 
 // vmState values for vmRecord.State: a MicroVM's lifecycle position from
-// launch to termination. There is no "terminated" state value — that's
-// represented by the item's absence, see vmLedger.Delete. vmStateSuspended
-// is only ever reached via vmLedger.ClaimIdleForSuspend (RemakePlan's T6),
-// for an image whose LifecycleConfig.SuspendMax is positive.
+// launch to termination. There is no "terminated" state value — a record
+// becomes absent by deletion, on one of two routes: a lamvmgr-driven
+// terminate passes through vmStateTerminating first
+// (vmLedger.ClaimForTermination's exclusive claim ahead of calling
+// TerminateMicrovm) and is deleted only once that call succeeds (see
+// claimAndTerminate); a MicroVM found already gone on the AWS side (native
+// idle policy or an external terminate got there first) has its record
+// deleted directly by the tick's reconciliation (see stopProbing), without
+// ever entering vmStateTerminating. vmStateSuspended is only ever reached via
+// vmLedger.ClaimIdleForSuspend (the idle-timeout suspend transition, idle ->
+// suspended), for an image whose LifecycleConfig.SuspendMax is positive.
 const (
 	vmStateProvisioning = "provisioning"
 	vmStateActive       = "active"
 	vmStateIdle         = "idle"
 	vmStateSuspended    = "suspended"
+	vmStateTerminating  = "terminating"
 )
 
 // vmRecord is the ledger table's single item shape: one item per MicroVM,
@@ -146,11 +154,12 @@ type vmLedger interface {
 	// count of MicroVMs currently counted against
 	// LifecycleConfig.MaxConcurrency (those in vmStateProvisioning or
 	// vmStateActive; vmStateIdle MicroVMs are warm but not executing a
-	// request, so they don't count) and MicroVM Selection Tier
+	// request, so they don't count, and neither does vmStateTerminating, a
+	// MicroVM already claimed for termination) and MicroVM Selection Tier
 	// 1/MicroVM Selection Tier 2 placement's candidate search over
 	// vmStateIdle/vmStateSuspended records. Uses a strongly
-	// consistent read so a Register, AcquireIdle, ClaimIdleForSuspend,
-	// AcquireSuspended, or SetState written by a concurrent request is never
+	// consistent read so any record written by a concurrent request — a
+	// Register or any of the claim-before-act state transitions — is never
 	// missed — an eventually consistent read could under-count in-flight
 	// MicroVMs and let acquireMicrovm admit past the limit, or miss a
 	// freshly available placement candidate.
@@ -177,18 +186,21 @@ type vmLedger interface {
 	AcquireIdle(ctx context.Context, imageArn, microvmID, expectedVersion string, now time.Time) error
 
 	// ClaimForTermination attempts an exclusive claim over microvmID's
-	// vmRecord ahead of calling TerminateMicrovm: deletes the record only if
-	// it is still expectedState at expectedVersion. Used by both the
-	// idle-timeout terminate path (expectedState vmStateIdle) and the
-	// stale-active auto-release path (expectedState vmStateActive). Returns
-	// errVMRecordClaimLost if the condition no longer holds — a concurrent
-	// claimant already moved this record on first — in which case the caller
-	// must not terminate it.
+	// vmRecord ahead of calling TerminateMicrovm: transitions it to
+	// vmStateTerminating, bumping Version, only if it is still expectedState
+	// at expectedVersion — the State/Version the caller has just itself
+	// observed (see claimAndTerminate), whatever that State happens to be.
+	// Returns errVMRecordClaimLost if the condition no longer holds — a
+	// concurrent claimant already moved this record on first — in which case
+	// the caller must not terminate it. A vmStateTerminating record is
+	// deleted by the caller only once TerminateMicrovm itself succeeds (see
+	// claimAndTerminate); until then it survives so a later tick can retry
+	// the terminate instead of the MicroVM silently surviving untracked.
 	ClaimForTermination(ctx context.Context, imageArn, microvmID, expectedState, expectedVersion string) error
 
-	// ClaimIdleForSuspend attempts the idle-timeout suspend path's (see
-	// RemakePlan's T6) exclusive claim over microvmID's vmRecord, ahead of
-	// calling SuspendMicrovm: transitions it from vmStateIdle to
+	// ClaimIdleForSuspend attempts the idle-timeout suspend path's exclusive
+	// claim over microvmID's vmRecord, ahead of calling SuspendMicrovm:
+	// transitions it from vmStateIdle to
 	// vmStateSuspended, bumping Version, only if it is still vmStateIdle at
 	// expectedVersion. Also shortens the record's ExpiresAt to expiresAt, so a
 	// suspended record whose MicroVM AWS's own native idle policy later
@@ -215,17 +227,6 @@ type vmLedger interface {
 	// AcquireSuspended already claimed this record first — in which case the
 	// caller should move on to its next suspended candidate.
 	AcquireSuspended(ctx context.Context, imageArn, microvmID, expectedVersion string, expiresAt int64, now time.Time) error
-
-	// Restore re-creates microvmID's vmRecord after claimAndTerminate's
-	// exclusive claim already deleted it (via ClaimForTermination) but the
-	// subsequent TerminateMicrovm call failed, leaving the MicroVM still
-	// running with no record to track it. rec's State, Endpoint, CreatedAt,
-	// LastActivity, and ExpiresAt are preserved from before the claim;
-	// Version is reassigned a fresh ULID, so the restored record never
-	// coincides with the deleted one's Version. Guarded by
-	// attribute_not_exists(SK): if some other write already recreated the
-	// record first, that record is left alone and an error is returned.
-	Restore(ctx context.Context, rec vmRecord) error
 
 	// TransitionState attempts runProbeTick's idle/active observation's
 	// exclusive claim over microvmID's vmRecord: moves it from fromState to
@@ -434,8 +435,10 @@ func (s *dynamoVMLedger) AcquireIdle(ctx context.Context, imageArn, microvmID, e
 
 // ClaimForTermination implements vmLedger.
 func (s *dynamoVMLedger) ClaimForTermination(ctx context.Context, imageArn, microvmID, expectedState, expectedVersion string) error {
-	err := s.table.Delete(attrPK, imagePK(imageArn)).
+	err := s.table.Update(attrPK, imagePK(imageArn)).
 		Range(attrSK, vmSK(microvmID)).
+		Set("State", vmStateTerminating).
+		Set("Version", ulid.Make().String()).
 		If("'State' = ? AND 'Version' = ?", expectedState, expectedVersion).
 		Run(ctx)
 	if err == nil {
@@ -482,24 +485,6 @@ func (s *dynamoVMLedger) AcquireSuspended(ctx context.Context, imageArn, microvm
 		return errVMRecordClaimLost
 	}
 	return fmt.Errorf("acquire suspended vm %s on image %s: %w", microvmID, imageArn, err)
-}
-
-// Restore implements vmLedger.
-func (s *dynamoVMLedger) Restore(ctx context.Context, rec vmRecord) error {
-	restored := vmRecord{
-		PK:           rec.PK,
-		SK:           rec.SK,
-		State:        rec.State,
-		Endpoint:     rec.Endpoint,
-		CreatedAt:    rec.CreatedAt,
-		LastActivity: rec.LastActivity,
-		ExpiresAt:    rec.ExpiresAt,
-		Version:      ulid.Make().String(),
-	}
-	if err := s.table.Put(restored).If("attribute_not_exists(SK)").Run(ctx); err != nil {
-		return fmt.Errorf("restore vm record for %s: %w", rec.microvmID(), err)
-	}
-	return nil
 }
 
 // TransitionState implements vmLedger.

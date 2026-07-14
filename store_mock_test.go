@@ -171,20 +171,6 @@ func (mr *MockvmLedgerMockRecorder) Register(ctx, imageArn, microvmID, now any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Register", reflect.TypeOf((*MockvmLedger)(nil).Register), ctx, imageArn, microvmID, now)
 }
 
-// Restore mocks base method.
-func (m *MockvmLedger) Restore(ctx context.Context, rec vmRecord) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Restore", ctx, rec)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// Restore indicates an expected call of Restore.
-func (mr *MockvmLedgerMockRecorder) Restore(ctx, rec any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Restore", reflect.TypeOf((*MockvmLedger)(nil).Restore), ctx, rec)
-}
-
 // ScanAll mocks base method.
 func (m *MockvmLedger) ScanAll(ctx context.Context) ([]vmRecord, error) {
 	m.ctrl.T.Helper()

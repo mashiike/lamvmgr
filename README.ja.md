@@ -56,7 +56,7 @@ curl -H "X-Forwarded-Host: <image>.lamvmgr.test" http://localhost:8080/
 | `--domain-suffix` | `LAMVMGR_DOMAIN_SUFFIX` | *(必須)* | MicroVM image名を解決するために取り除くホスト名サフィックス。例: `example.com`なら`<image>.example.com`から解決 |
 | `--default-trigger` | `LAMVMGR_DEFAULT_TRIGGER` | `none` | このimageのMicroVMを到達可能にするエントリポイント。`none`(HTTPリクエストは404)または`http`。per-image上書き: タグ`lamvmgr:trigger` |
 | `--default-probe` | `LAMVMGR_DEFAULT_PROBE` | *(未設定)* | MicroVMがbusy/idleかを尋ねるprobeパス。未設定ならin-flightリクエストの有無のみでidleを判定。per-image上書き: タグ`lamvmgr:probe` |
-| `--default-idle-timeout` | `LAMVMGR_DEFAULT_IDLE_TIMEOUT` | `2m` | MicroVMをterminateするまでのidle継続時間。`0`は最初のidle観測でterminate。per-image上書き: タグ`lamvmgr:idle-timeout` |
+| `--default-idle-timeout` | `LAMVMGR_DEFAULT_IDLE_TIMEOUT` | `2m` | MicroVMを退役(terminate。`suspend-max`も設定されていれば先にsuspend)させるまでのidle継続時間。`0`はidleになる瞬間に即退役。per-image上書き: タグ`lamvmgr:idle-timeout` |
 | `--default-auth-token-ttl` | `LAMVMGR_DEFAULT_AUTH_TOKEN_TTL` | `15m` | MicroVM認証トークンの有効期間(1分〜60分)。per-image上書き: タグ`lamvmgr:auth-token-ttl` |
 | `--default-execution-role-arn` | `LAMVMGR_DEFAULT_EXECUTION_ROLE_ARN` | *(未設定)* | MicroVM実行時に引き受けるIAMロールARN。未設定ならimage自身のデフォルト実行ロールを使用。per-image上書き: タグ`lamvmgr:execution-role-arn` |
 | `--default-max-concurrency` | `LAMVMGR_DEFAULT_MAX_CONCURRENCY` | `10000` | このimageで同時にリクエストを実行するMicroVMの最大数。超過時は429(キューイングなし)。per-image上書き: タグ`lamvmgr:max-concurrency` |
@@ -95,7 +95,10 @@ curl -H "X-Forwarded-Host: <image>.lamvmgr.test" http://localhost:8080/
 
 - **1 MicroVM = 同時接続1**。Lambdaの実行環境と同じモデルで、Busyな MicroVMが他のリクエストと相乗りすることはありません。Busy中に新しいリクエストが来ると新しいMicroVMがRunされます。
 - Placementは順に **MicroVM Selection Tier 1**: idleなMicroVMの再利用(~0秒) → **MicroVM Selection Tier 2**: suspendされたMicroVMのresume(~1秒、`suspend-max > 0`のimageのみ) → **MicroVM Selection Tier 3**: 新規Run(~2秒)、の順で試みます。
-- **probe-drivenとprobe-lessの違い**: `probe`が設定されている場合、lamvmgrは定期的にそのパスを呼んでBusy/Healthy(idle)を判定します。未設定(probe-less)の場合、レスポンスを返した時点で即idleと判断し、そのまま退役させます — これはフォールバックではなく正式にサポートされた恒久的なモードです。
+- **probe-drivenとprobe-lessの違い**: `probe`が設定されている場合、lamvmgrは定期的にそのパスを呼んでBusy/Healthy(idle)を判定します。未設定(probe-less)の場合、レスポンスを返した時点で即idleと判断します — これはフォールバックではなく正式にサポートされた恒久的なモードです。idleになった後どうなるかは、probeの有無ではなく`idle-timeout`/`suspend-max`だけで決まります:
+  - `idle-timeout: 0`: 即座に退役(terminate)します — 一度きりのMicroVM(再利用されません)
+  - `idle-timeout`を設定・`suspend-max: 0`(デフォルト): `idle-timeout`が経過するまでidleのまま再利用可能(MicroVM Selection Tier 1)で、経過後terminateします
+  - `idle-timeout`・`suspend-max`両方を設定: `idle-timeout`が経過するまでidleのまま再利用可能で、経過後suspendし(MicroVM Selection Tier 2でresume可能)、`suspend-max`が経過するとterminateします
 - **`trigger`**(デフォルト`none`)は、来たHTTPリクエストがそのimageに到達できるかどうかを決めるゲートです。明示的に`trigger=http`をタグ付けしたimageだけがプロキシから到達可能になり、未設定・不正な値は安全側の`none`(404)にフォールバックします。
 
 ライフサイクルモデル・台帳スキーマ・並行性設計の詳細は[docs/ja/design.md](docs/ja/design.md)を参照してください。
@@ -105,6 +108,7 @@ curl -H "X-Forwarded-Host: <image>.lamvmgr.test" http://localhost:8080/
 - **lamvmgr自体は認証機構を持ちません。** 前段(Function URLの`AuthType`、CloudFront、WAF等)またはMicroVMアプリケーション側で認証を担保してください。
 - **lamvmgrは`X-Forwarded-Host`ヘッダを信頼して対象imageを解決します**([Configuration](#configuration)参照)。lamvmgrの前段に立つリバースプロキシは、このヘッダを自身で正規化・設定する必要があります。外部からの値を未検証のまま素通りさせないこと。
 - **`--default-max-concurrency`(デフォルト`10000`)はソフトな、best-effortの上限です。** 厳密な入場制御ではなく、並行バースト時には瞬間的に超過し得ます。imageのウォーム/suspend済みの容量を超えるリクエストは新規MicroVMの起動(=課金)に直結するため、本番ではデフォルトより十分に絞ることを推奨します。
+- **未知のサブドメイン(正しい形式だが実在しないimage名)へのリクエストは、解決のため`ListMicrovmImages`(アカウント全体で共有されるレート上限を持つLambdaのコントロールプレーンAPI)呼び出しを誘発します。** 解決結果(not-found含む)はキャッシュされますが、キャッシュ容量(1024エントリ)を超える数の異なる名前を循環させられるとキャッシュが無効化され、リクエストごとにAPIを叩かせられます。この解決は`trigger`の判定より前に行われるため、`trigger=none`では防げません。前段(CloudFront + WAF、Function URLの`AuthType`等)には認証だけでなくレート制限も設定してください。
 
 ## 必要なAWSリソース
 
