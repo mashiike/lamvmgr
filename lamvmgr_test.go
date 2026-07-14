@@ -52,8 +52,10 @@ func (w *cancelOnWriteRecorder) Write(b []byte) (int, error) {
 // schedulerClient is always nil: no test in this file configures Probe in a
 // way that reaches it. ledger is a fresh, permissive MockvmLedger (AnyTimes()
 // on every method, reporting no vms at all — zero in-flight, no idle or
-// suspended candidates — and accepting every Register/SetState/Delete
-// call): NewApp requires a non-nil
+// suspended candidates — and accepting every Register/SetState/Delete/
+// ClaimForTermination call, with Get returning a plausible vmStateActive
+// record so finishProbeLessRequest's claimAndTerminate path has something to
+// claim): NewApp requires a non-nil
 // ledger (see its own doc comment), and no test in this file cares about
 // ledger-tracking behavior by default, so every test gets an effectively
 // unlimited MaxConcurrency, no MicroVM Selection Tier 1 candidates, and a
@@ -90,6 +92,8 @@ func newTestApp(t *testing.T, client LambdaMicrovmClient, opts AppOptions) *App 
 	ledger.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 	ledger.EXPECT().Register(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	ledger.EXPECT().SetState(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	ledger.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(vmRecord{State: vmStateActive, Version: "test-version"}, true, nil).AnyTimes()
+	ledger.EXPECT().ClaimForTermination(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	ledger.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	app, err := NewApp(opts, client, nil, ledger)
 	if err != nil {
@@ -465,7 +469,7 @@ func TestApp_acquireMicrovm(t *testing.T) {
 		}
 	})
 
-	t.Run("fresh launch: deletes the vm record when waitForRunning fails", func(t *testing.T) {
+	t.Run("fresh launch: claims and terminates the microvm when waitForRunning fails", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		client := NewMockLambdaMicrovmClient(ctrl)
@@ -477,10 +481,15 @@ func TestApp_acquireMicrovm(t *testing.T) {
 		}).Return(&lambdamicrovms.GetMicrovmOutput{
 			State: types.MicrovmStateTerminated,
 		}, nil)
+		client.EXPECT().TerminateMicrovm(gomock.Any(), &lambdamicrovms.TerminateMicrovmInput{
+			MicrovmIdentifier: aws.String("vm-new"),
+		}).Return(&lambdamicrovms.TerminateMicrovmOutput{}, nil)
 
 		ledger := NewMockvmLedger(ctrl)
 		ledger.EXPECT().List(gomock.Any(), imageArn).Return(nil, nil)
 		ledger.EXPECT().Register(gomock.Any(), imageArn, "vm-new", gomock.Any()).Return(nil)
+		ledger.EXPECT().Get(gomock.Any(), imageArn, "vm-new").Return(vmRecord{State: vmStateProvisioning, Version: "v1"}, true, nil)
+		ledger.EXPECT().ClaimForTermination(gomock.Any(), imageArn, "vm-new", vmStateProvisioning, "v1").Return(nil)
 		ledger.EXPECT().Delete(gomock.Any(), imageArn, "vm-new").Return(nil)
 
 		app := newTestApp(t, client, AppOptions{Listen: ":0"})
@@ -490,7 +499,39 @@ func TestApp_acquireMicrovm(t *testing.T) {
 		}
 	})
 
-	t.Run("fresh launch: deletes the vm record when starting the prober fails", func(t *testing.T) {
+	t.Run("fresh launch: sets vmStateActive and returns an error when SetState fails", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().RunMicrovm(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.RunMicrovmOutput{
+			MicrovmId: aws.String("vm-new"),
+		}, nil)
+		client.EXPECT().GetMicrovm(gomock.Any(), &lambdamicrovms.GetMicrovmInput{
+			MicrovmIdentifier: aws.String("vm-new"),
+		}).Return(&lambdamicrovms.GetMicrovmOutput{
+			State:    types.MicrovmStateRunning,
+			Endpoint: aws.String("vm-new.example.com"),
+		}, nil)
+		client.EXPECT().TerminateMicrovm(gomock.Any(), &lambdamicrovms.TerminateMicrovmInput{
+			MicrovmIdentifier: aws.String("vm-new"),
+		}).Return(&lambdamicrovms.TerminateMicrovmOutput{}, nil)
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().List(gomock.Any(), imageArn).Return(nil, nil)
+		ledger.EXPECT().Register(gomock.Any(), imageArn, "vm-new", gomock.Any()).Return(nil)
+		ledger.EXPECT().SetState(gomock.Any(), imageArn, "vm-new", vmStateActive, "vm-new.example.com", gomock.Any()).Return(errors.New("boom"))
+		ledger.EXPECT().Get(gomock.Any(), imageArn, "vm-new").Return(vmRecord{State: vmStateProvisioning, Version: "v1"}, true, nil)
+		ledger.EXPECT().ClaimForTermination(gomock.Any(), imageArn, "vm-new", vmStateProvisioning, "v1").Return(nil)
+		ledger.EXPECT().Delete(gomock.Any(), imageArn, "vm-new").Return(nil)
+
+		app := newTestApp(t, client, AppOptions{Listen: ":0"})
+		app.ledger = ledger
+		if _, _, err := app.acquireMicrovm(context.Background(), "api", imageArn, &LifecycleConfig{MaxConcurrency: maxConcurrency, IdleTimeout: durationPtr(2 * time.Minute), SuspendMax: durationPtr(0)}); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("fresh launch: claims and terminates the microvm when starting the prober fails", func(t *testing.T) {
 		t.Parallel()
 		probe := "/ping"
 		ctrl := gomock.NewController(t)
@@ -504,15 +545,21 @@ func TestApp_acquireMicrovm(t *testing.T) {
 			State:    types.MicrovmStateRunning,
 			Endpoint: aws.String("vm-new.example.com"),
 		}, nil)
+		client.EXPECT().TerminateMicrovm(gomock.Any(), &lambdamicrovms.TerminateMicrovmInput{
+			MicrovmIdentifier: aws.String("vm-new"),
+		}).Return(&lambdamicrovms.TerminateMicrovmOutput{}, nil)
 
 		ledger := NewMockvmLedger(ctrl)
 		ledger.EXPECT().List(gomock.Any(), imageArn).Return(nil, nil)
 		ledger.EXPECT().Register(gomock.Any(), imageArn, "vm-new", gomock.Any()).Return(nil)
 		ledger.EXPECT().SetState(gomock.Any(), imageArn, "vm-new", vmStateActive, "vm-new.example.com", gomock.Any()).Return(nil)
+		ledger.EXPECT().Get(gomock.Any(), imageArn, "vm-new").Return(vmRecord{State: vmStateActive, Version: "v2"}, true, nil)
+		ledger.EXPECT().ClaimForTermination(gomock.Any(), imageArn, "vm-new", vmStateActive, "v2").Return(nil)
 		ledger.EXPECT().Delete(gomock.Any(), imageArn, "vm-new").Return(nil)
 
 		prober := NewMockprobeScheduler(ctrl)
 		prober.EXPECT().Start(gomock.Any(), "api", "vm-new").Return(errors.New("boom"))
+		prober.EXPECT().Stop(gomock.Any(), "vm-new").Return(nil)
 
 		app := newTestApp(t, client, AppOptions{Listen: ":0"})
 		app.ledger = ledger
@@ -546,6 +593,46 @@ func TestApp_acquireMicrovm(t *testing.T) {
 		app := newTestApp(t, client, AppOptions{Listen: ":0"})
 		app.ledger = ledger
 		endpoint, microvmID, err := app.acquireMicrovm(context.Background(), "api", imageArn, &LifecycleConfig{MaxConcurrency: maxConcurrency, IdleTimeout: durationPtr(2 * time.Minute), SuspendMax: durationPtr(0)})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if microvmID != "vm-new" || endpoint != "vm-new.example.com" {
+			t.Errorf("got (%q, %q), want (%q, %q)", endpoint, microvmID, "vm-new.example.com", "vm-new")
+		}
+	})
+
+	t.Run("a terminating record neither counts toward in-flight nor is offered as a microvm selection tier 1/2 candidate", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().RunMicrovm(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.RunMicrovmOutput{
+			MicrovmId: aws.String("vm-new"),
+		}, nil)
+		client.EXPECT().GetMicrovm(gomock.Any(), &lambdamicrovms.GetMicrovmInput{
+			MicrovmIdentifier: aws.String("vm-new"),
+		}).Return(&lambdamicrovms.GetMicrovmOutput{
+			State:    types.MicrovmStateRunning,
+			Endpoint: aws.String("vm-new.example.com"),
+		}, nil)
+		// No ResumeMicrovm expectation: gomock fails the test if the
+		// terminating record is ever offered to microvm selection tier 2 as
+		// a suspended candidate.
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().List(gomock.Any(), imageArn).Return([]vmRecord{{State: vmStateTerminating, Version: "v1"}}, nil)
+		// No AcquireIdle/AcquireSuspended expectation: gomock fails the test
+		// if the terminating record is ever offered to microvm selection
+		// tier 1/2 as an idle/suspended candidate.
+		ledger.EXPECT().Register(gomock.Any(), imageArn, "vm-new", gomock.Any()).Return(nil)
+		ledger.EXPECT().SetState(gomock.Any(), imageArn, "vm-new", vmStateActive, "vm-new.example.com", gomock.Any()).Return(nil)
+
+		app := newTestApp(t, client, AppOptions{Listen: ":0"})
+		app.ledger = ledger
+		// MaxConcurrency 1 with only a terminating record present: if
+		// terminating counted toward in-flight, this would return
+		// errMaxConcurrencyExceeded instead of falling through to a fresh
+		// launch.
+		endpoint, microvmID, err := app.acquireMicrovm(context.Background(), "api", imageArn, &LifecycleConfig{MaxConcurrency: maxConcurrency, IdleTimeout: durationPtr(2 * time.Minute), SuspendMax: durationPtr(10 * time.Minute)})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1208,6 +1295,8 @@ func TestApp_ServeHTTP(t *testing.T) {
 		ledger.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil)
 		ledger.EXPECT().Register(gomock.Any(), gomock.Any(), "vm-1", gomock.Any()).Return(nil)
 		ledger.EXPECT().SetState(gomock.Any(), gomock.Any(), "vm-1", vmStateActive, endpoint, gomock.Any()).Return(nil)
+		ledger.EXPECT().Get(gomock.Any(), gomock.Any(), "vm-1").Return(vmRecord{State: vmStateActive, Version: "v1"}, true, nil)
+		ledger.EXPECT().ClaimForTermination(gomock.Any(), gomock.Any(), "vm-1", vmStateActive, "v1").Return(nil)
 		ledger.EXPECT().Delete(gomock.Any(), gomock.Any(), "vm-1").Return(nil)
 		// No SetState(..., vmStateIdle, ...) expectation: gomock fails the
 		// test if the failed backend is handed back to MicroVM Selection
@@ -1429,7 +1518,7 @@ func TestApp_ServeHTTP(t *testing.T) {
 		}
 	})
 
-	t.Run("probe-less: deletes the vm record even when createAuthToken fails after acquiring", func(t *testing.T) {
+	t.Run("probe-less: terminates the microvm on AWS's side, not just the vm record, when createAuthToken fails after acquiring", func(t *testing.T) {
 		t.Parallel()
 
 		ctrl := gomock.NewController(t)
@@ -1450,16 +1539,16 @@ func TestApp_ServeHTTP(t *testing.T) {
 			Endpoint: aws.String("vm-1.example.com"),
 		}, nil)
 		client.EXPECT().CreateMicrovmAuthToken(gomock.Any(), gomock.Any()).Return(nil, errors.New("boom"))
-		// No SuspendMicrovm/TerminateMicrovm expectation: createAuthToken's
-		// failure returns before ServeHTTP reaches that block (a known,
-		// separate pre-existing gap — see the MaxConcurrency plan's "見つけた
-		// が直さないこと" — this test only asserts the vm record isn't also
-		// left behind).
+		client.EXPECT().TerminateMicrovm(gomock.Any(), &lambdamicrovms.TerminateMicrovmInput{
+			MicrovmIdentifier: aws.String("vm-1"),
+		}).Return(&lambdamicrovms.TerminateMicrovmOutput{}, nil)
 
 		ledger := NewMockvmLedger(ctrl)
 		ledger.EXPECT().List(gomock.Any(), "arn:aws:lambda:us-east-1:123456789012:microvm-image/api").Return(nil, nil)
 		ledger.EXPECT().Register(gomock.Any(), "arn:aws:lambda:us-east-1:123456789012:microvm-image/api", "vm-1", gomock.Any()).Return(nil)
 		ledger.EXPECT().SetState(gomock.Any(), "arn:aws:lambda:us-east-1:123456789012:microvm-image/api", "vm-1", vmStateActive, "vm-1.example.com", gomock.Any()).Return(nil)
+		ledger.EXPECT().Get(gomock.Any(), "arn:aws:lambda:us-east-1:123456789012:microvm-image/api", "vm-1").Return(vmRecord{State: vmStateActive, Version: "v1"}, true, nil)
+		ledger.EXPECT().ClaimForTermination(gomock.Any(), "arn:aws:lambda:us-east-1:123456789012:microvm-image/api", "vm-1", vmStateActive, "v1").Return(nil)
 		ledger.EXPECT().Delete(gomock.Any(), "arn:aws:lambda:us-east-1:123456789012:microvm-image/api", "vm-1").Return(nil)
 
 		app := newTestApp(t, client, AppOptions{DomainSuffix: "example.com", ResourceTagPrefix: "lamvmgr:"})
@@ -1639,6 +1728,25 @@ func TestApp_ServeHTTP(t *testing.T) {
 		if got := w.Header().Get("X-Backend"); got != "ok" {
 			t.Errorf("X-Backend header = %q, want %q", got, "ok")
 		}
+	})
+}
+
+func TestApp_finishProbeLessRequest(t *testing.T) {
+	t.Parallel()
+
+	t.Run("vm record missing: returns without calling TerminateMicrovm", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		// No TerminateMicrovm expectation: gomock fails the test if
+		// finishProbeLessRequest tries to terminate a microvm whose vm
+		// record no longer exists.
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{}, false, nil)
+
+		app := &App{client: client, ledger: ledger}
+		app.finishProbeLessRequest(context.Background(), "arn:api", "vm-1", &LifecycleConfig{IdleTimeout: durationPtr(0)}, false)
 	})
 }
 

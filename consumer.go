@@ -83,26 +83,33 @@ func lifecycleManaged(cfg *LifecycleConfig) bool {
 //     (the MicroVM no longer exists at all): this tick's vmRecord and
 //     probeScheduler entry are stale, so both are torn down (see
 //     stopProbing).
-//   - SUSPENDED: left alone unconditionally. A legitimate suspend
-//     (RemakePlan's T6, via claimAndSuspendIdle) is already reflected in the
-//     ledger and recovers via MicroVM Selection Tier 2 placement
-//     (acquireSuspendedMicrovm) or the ledger's TTL. An orphan (AWS's own
-//     native idle policy safety valve — see buildIdlePolicy — suspended a
-//     MicroVM lamvmgr never intended to keep tracking) is reclaimed by
-//     native's own SuspendedDurationSeconds, which eventually terminates it
+//   - SUSPENDED: left alone unconditionally. A legitimate suspend (the
+//     idle-timeout suspend transition, via claimAndSuspendIdle) is already
+//     reflected in the ledger and recovers via MicroVM Selection Tier 2
+//     placement (acquireSuspendedMicrovm) or the ledger's TTL. An orphan
+//     (AWS's own native idle policy safety valve — see buildIdlePolicy —
+//     suspended a MicroVM lamvmgr never intended to keep tracking) is
+//     reclaimed by native's own SuspendedDurationSeconds, which eventually
+//     terminates it
 //     — the next tick's GetMicrovm then observes TERMINATED or a
 //     ResourceNotFoundException and reconciles it via stopProbing above.
 //     Never terminated directly from here: doing so used to race with a
 //     MicroVM Selection Tier 2 resume in flight for the same MicroVM.
 //   - PENDING/SUSPENDING/TERMINATING (transient): neither reconciled nor
 //     evaluated for idle-timeout this tick; the next tick re-checks.
-//   - RUNNING: proceeds to idle-timeout evaluation, branching on whether
-//     cfg.Probe is set — runProbeDrivenTick calls the probe endpoint to
-//     observe Healthy/Busy; runProbeLessTick reads the ledger's State/
-//     LastActivity alone, without ever calling the MicroVM. Both share
-//     idleShouldTerminate's trigger condition and retireIdle's disposition
-//     (terminate or suspend), including claimAndTerminate's and
-//     claimAndSuspendIdle's shared claim-before-act invariant.
+//   - RUNNING: first checked against the ledger for a vmStateTerminating
+//     record left behind by an earlier claimAndTerminate whose
+//     TerminateMicrovm call failed — that retry (via claimAndTerminate
+//     again) happens before idle-timeout evaluation, not after, so a record
+//     already claimed for termination can never be observed and
+//     transitioned back to active/idle first. Otherwise, proceeds to
+//     idle-timeout evaluation, branching on whether cfg.Probe is set —
+//     runProbeDrivenTick calls the probe endpoint to observe Healthy/Busy;
+//     runProbeLessTick reads the ledger's State/LastActivity alone, without
+//     ever calling the MicroVM. Both share idleShouldTerminate's trigger
+//     condition and retireIdle's disposition (terminate or suspend),
+//     including claimAndTerminate's and claimAndSuspendIdle's shared
+//     claim-before-act invariant.
 //
 // cfg.IdleTimeout, cfg.DrainHeadroom, and cfg.SuspendMax are assumed non-nil:
 // NewApp guarantees the defaults are set, and ApplyTags never replaces a
@@ -146,6 +153,20 @@ func (a *App) runProbeTick(ctx context.Context, tick probeTick) (stopped bool, e
 	default:
 		slog.DebugContext(ctx, "probe tick: microvm is in a transient state, trying again next tick", "microvm_id", tick.MicrovmID, "state", out.State)
 		return false, nil
+	}
+
+	rec, ok, err := a.ledger.Get(ctx, imageArn, tick.MicrovmID)
+	if err != nil {
+		return false, fmt.Errorf("get vm record for %s: %w", tick.MicrovmID, err)
+	}
+	// Checked ahead of the probe/probe-less dispatch below, not after: this
+	// is what drives the retry of a terminate left incomplete by an earlier
+	// tick (routing it back into claimAndTerminate). updateIdleState's own
+	// vmStateTerminating guard is a separate concern — it only prevents a
+	// concurrent tick's claim, landing mid-callProbe, from reviving this
+	// record; it never re-invokes claimAndTerminate itself.
+	if ok && rec.State == vmStateTerminating {
+		return a.claimAndTerminate(ctx, imageArn, tick.MicrovmID, rec, "probe tick: retried terminating microvm")
 	}
 
 	if cfg.Probe != nil {
@@ -225,18 +246,19 @@ func (a *App) runProbeLessTick(ctx context.Context, imageArn, microvmID string, 
 
 // idleShouldTerminate reports whether rec — already observed to be
 // vmStateIdle — has earned exit from idle standby on this tick: either its
-// idle streak (now - rec.LastActivity) has reached cfg.IdleTimeout
-// (RemakePlan's T5/T6 idle leg), or its remaining lifetime before
+// idle streak (now - rec.LastActivity) has reached cfg.IdleTimeout (the
+// shared idle-timeout trigger for retireIdle's terminate and suspend
+// dispositions alike), or its remaining lifetime before
 // microvmMaxLifetimeSeconds (see remainingLifetime) has dropped below
-// cfg.DrainHeadroom (T5's early-retirement leg — the same guard
+// cfg.DrainHeadroom (the early-retirement leg — the same guard
 // acquireIdleMicrovm applies before ever handing this MicroVM to a new
 // request, so a MicroVM that would fail that guard isn't instead left idle
 // indefinitely). false for anything other than vmStateIdle: only an idle
 // MicroVM is ever an exit candidate here.
 //
 // Earning exit doesn't by itself mean termination: retireIdle decides
-// whether the actual disposition is terminate (T5) or suspend (T6, for an
-// image with a positive cfg.SuspendMax and enough remaining lifetime).
+// whether the actual disposition is terminate or suspend (for an image with
+// a positive cfg.SuspendMax and enough remaining lifetime).
 func idleShouldTerminate(rec vmRecord, cfg *LifecycleConfig, now time.Time) bool {
 	if rec.State != vmStateIdle {
 		return false
@@ -251,12 +273,11 @@ func idleShouldTerminate(rec vmRecord, cfg *LifecycleConfig, now time.Time) bool
 // runProbeDrivenTick and runProbeLessTick, once rec has earned exit from
 // idle standby: a positive cfg.IdleTimeout together with cfg.SuspendMax > 0
 // and rec's remaining lifetime still clearing cfg.DrainHeadroom hands off to
-// claimAndSuspendIdle (RemakePlan's T6); otherwise — cfg.SuspendMax == 0, the
-// early-retirement leg (see idleShouldTerminate's own doc comment), or a
-// one-shot image (cfg.IdleTimeout == 0, never reused — see docs/en/design.md)
-// — claimAndTerminate (T5) is used instead, since suspending for reuse a
-// MicroVM that is about to be reclaimed, or that must never be reused, buys
-// nothing (see RemakePlan §3's T6 exception).
+// claimAndSuspendIdle; otherwise — cfg.SuspendMax == 0, the early-retirement
+// leg (see idleShouldTerminate's own doc comment), or a one-shot image
+// (cfg.IdleTimeout == 0, never reused — see docs/en/design.md) —
+// claimAndTerminate is used instead, since suspending for reuse a MicroVM
+// that is about to be reclaimed, or that must never be reused, buys nothing.
 func (a *App) retireIdle(ctx context.Context, imageArn, microvmID string, rec vmRecord, cfg *LifecycleConfig, now time.Time, logPrefix string) (stopped bool, err error) {
 	if *cfg.IdleTimeout > 0 && *cfg.SuspendMax > 0 && remainingLifetime(now, rec.CreatedAt) >= *cfg.DrainHeadroom {
 		suspendedDuration := max(*cfg.SuspendMax, nativeSuspendedDurationSeconds*time.Second)
@@ -267,29 +288,39 @@ func (a *App) retireIdle(ctx context.Context, imageArn, microvmID string, rec vm
 }
 
 // claimAndTerminate is runProbeTick's terminate path, shared by retireIdle's
-// idle-timeout disposition and runProbeLessTick's stale-active auto-release.
-// It enforces the claim-before-act invariant: vmLedger.ClaimForTermination's
-// exclusive claim on microvmID's record (still rec.State at rec.Version)
-// must succeed before TerminateMicrovm is ever issued. A concurrent caller
-// that already moved the same MicroVM on (bumping its version) wins that
-// race every time: this call then just backs off (stopped=false, err=nil)
-// rather than terminating a MicroVM that claim no longer describes.
+// idle-timeout disposition, runProbeLessTick's stale-active auto-release,
+// and runProbeTick's own vmStateTerminating retry (see its doc comment). It
+// enforces the claim-before-act invariant: vmLedger.ClaimForTermination's
+// exclusive claim on microvmID's record (still rec.State at rec.Version,
+// transitioning it to vmStateTerminating) must succeed before
+// TerminateMicrovm is ever issued. A concurrent caller that already moved
+// the same MicroVM on (bumping its version) wins that race every time: this
+// call then just backs off (stopped=false, err=nil) rather than terminating
+// a MicroVM that claim no longer describes. Calling this again on a record
+// already rec.State == vmStateTerminating is expected and safe: the caller
+// passes rec.State/rec.Version straight through as the claim's expected
+// State/Version, so ClaimForTermination just re-affirms the same
+// vmStateTerminating transition and bumps Version again.
 //
-// A successful claim has already deleted the ledger record (that's what
-// ClaimForTermination's conditional Delete does). If TerminateMicrovm then
-// fails — the MicroVM is still running on AWS's side — rec is restored via
-// vmLedger.Restore as a compensating action, so a later tick observes the
-// record again and can retry the terminate instead of the MicroVM silently
-// surviving untracked until AWS's own 8h cap. A Restore failure is only
-// logged (slog.Warn): the terminate error already being returned takes
-// priority, and the record is lost the same way it always was before this
-// compensation existed. On a successful terminate, only the probeScheduler
-// entry is torn down afterward — not the fuller stopProbing, whose own
-// Delete call would be redundant.
+// A successful claim leaves the record in vmStateTerminating — not deleted —
+// so a TerminateMicrovm failure leaves it there for a later tick to retry
+// this same call against, instead of the MicroVM silently surviving
+// untracked. isMicrovmNotFoundErr is treated as a successful terminate: a
+// concurrent tick (or a previous, unacknowledged attempt) may have already
+// terminated this MicroVM, and re-issuing TerminateMicrovm against an
+// already-gone MicrovmIdentifier only fails with that same error again.
+// Once TerminateMicrovm has (effectively) succeeded, the record is deleted
+// unconditionally: by this point the MicroVM is confirmed gone from AWS's
+// side, so the record's current State no longer matters and deleting it is
+// correct regardless. A later claimant racing for the same record — this
+// call's own ClaimForTermination doesn't rule that out — either finds it
+// already gone (Delete is a no-op then) or claims and deletes it itself,
+// idempotently; only the probeScheduler entry is torn down afterward, not
+// the fuller stopProbing, whose own Delete call would be redundant.
 func (a *App) claimAndTerminate(ctx context.Context, imageArn, microvmID string, rec vmRecord, logMsg string, logArgs ...any) (stopped bool, err error) {
 	if err := a.ledger.ClaimForTermination(ctx, imageArn, microvmID, rec.State, rec.Version); err != nil {
 		if errors.Is(err, errVMRecordClaimLost) {
-			slog.InfoContext(ctx, "probe tick: microvm was claimed by a concurrent caller before termination could win the race, backing off", "microvm_id", microvmID)
+			slog.InfoContext(ctx, "microvm was claimed by a concurrent caller before termination could win the race, backing off", "microvm_id", microvmID)
 			return false, nil
 		}
 		return false, fmt.Errorf("claim microvm %s for termination: %w", microvmID, err)
@@ -297,14 +328,14 @@ func (a *App) claimAndTerminate(ctx context.Context, imageArn, microvmID string,
 
 	if _, err := a.client.TerminateMicrovm(ctx, &lambdamicrovms.TerminateMicrovmInput{
 		MicrovmIdentifier: aws.String(microvmID),
-	}); err != nil {
-		if restoreErr := a.ledger.Restore(ctx, rec); restoreErr != nil {
-			slog.WarnContext(ctx, "restore vm record after failed terminate failed, relying on DynamoDB TTL to clean it up", "microvm_id", microvmID, "error", restoreErr)
-		}
+	}); err != nil && !isMicrovmNotFoundErr(err) {
 		return false, fmt.Errorf("terminate microvm %s: %w", microvmID, err)
 	}
 	slog.InfoContext(ctx, logMsg, append([]any{"microvm_id", microvmID}, logArgs...)...)
 
+	if err := a.ledger.Delete(ctx, imageArn, microvmID); err != nil {
+		return false, fmt.Errorf("delete vm record for %s after terminate: %w", microvmID, err)
+	}
 	if err := a.prober.Stop(ctx, microvmID); err != nil {
 		return false, fmt.Errorf("stop prober for %s: %w", microvmID, err)
 	}
@@ -321,8 +352,8 @@ func (a *App) claimAndTerminate(ctx context.Context, imageArn, microvmID string,
 // Selection Tier 2 resume racing the boundary still finds it.
 const suspendedRecordTTLMargin = 15 * time.Minute
 
-// claimAndSuspendIdle is retireIdle's idle-timeout suspend path (RemakePlan's
-// T6), used instead of claimAndTerminate once cfg.SuspendMax is positive
+// claimAndSuspendIdle is retireIdle's idle-timeout suspend path, used
+// instead of claimAndTerminate once cfg.SuspendMax is positive
 // and microvmID has at least cfg.DrainHeadroom of remaining lifetime. It
 // enforces the same claim-before-act invariant as claimAndTerminate:
 // vmLedger.ClaimIdleForSuspend's exclusive claim on microvmID's record (still
@@ -342,8 +373,7 @@ const suspendedRecordTTLMargin = 15 * time.Minute
 // always delete this MicroVM's schedule on
 // suspend (see probeScheduler.Stop) still holds: recovery from
 // cfg.SuspendMax overrun is delegated entirely to AWS's own native idle
-// policy (see buildIdlePolicy, RemakePlan's T8 and §4), not to a further
-// lamvmgr-driven tick.
+// policy (see buildIdlePolicy), not to a further lamvmgr-driven tick.
 func (a *App) claimAndSuspendIdle(ctx context.Context, imageArn, microvmID, expectedVersion string, expiresAt int64, logMsg string, logArgs ...any) (stopped bool, err error) {
 	if err := a.ledger.ClaimIdleForSuspend(ctx, imageArn, microvmID, expectedVersion, expiresAt); err != nil {
 		if errors.Is(err, errVMRecordClaimLost) {
@@ -442,11 +472,15 @@ func (a *App) stopProbing(ctx context.Context, imageArn, microvmID string) error
 // retrying: a concurrent AcquireIdle, AcquireSuspended,
 // ClaimForTermination, or ClaimIdleForSuspend that already moved this
 // MicroVM on since it was observed here wins, and this tick's transition is
-// abandoned rather than overwriting it (errVMRecordClaimLost). Returns the
-// record's post-update state: a zero vmRecord (its State is "", never
-// vmStateIdle) if the MicroVM is HealthyBusy, its vmRecord no longer exists,
-// or its transition was abandoned; the current vmRecord — including the
-// idle streak's start time in LastActivity and the Version
+// abandoned rather than overwriting it (errVMRecordClaimLost). A record
+// already vmStateTerminating when observed here is likewise left untouched —
+// runProbeTick's own intercept only catches this ahead of the call that led
+// here; a concurrent tick's claim landing while that call was in flight
+// still has to be caught again on this side. Returns the record's
+// post-update state: a zero vmRecord (its State is "", never vmStateIdle) if
+// the MicroVM is HealthyBusy, its vmRecord no longer exists, is already
+// vmStateTerminating, or its transition was abandoned; the current vmRecord
+// — including the idle streak's start time in LastActivity and the Version
 // idleShouldTerminate/retireIdle need — if Healthy and the transition into
 // idle went through.
 //
@@ -464,6 +498,13 @@ func (a *App) updateIdleState(ctx context.Context, imageArn, microvmID string, r
 		return vmRecord{}, fmt.Errorf("get vm record for %s: %w", microvmID, err)
 	}
 	if !ok {
+		return vmRecord{}, nil
+	}
+	// runProbeTick's own vmStateTerminating intercept only guards a single
+	// tick's linear flow: a concurrent tick can still claim this record for
+	// termination while callProbe above is in flight, so it must be
+	// rechecked here too or a HealthyBusy/Healthy observation would revive it.
+	if rec.State == vmStateTerminating {
 		return vmRecord{}, nil
 	}
 
