@@ -158,8 +158,8 @@ type vmLedger interface {
 	// MicroVM already claimed for termination) and MicroVM Selection Tier
 	// 1/MicroVM Selection Tier 2 placement's candidate search over
 	// vmStateIdle/vmStateSuspended records. Uses a strongly
-	// consistent read so a Register, AcquireIdle, ClaimIdleForSuspend,
-	// AcquireSuspended, or SetState written by a concurrent request is never
+	// consistent read so any record written by a concurrent request — a
+	// Register or any of the claim-before-act state transitions — is never
 	// missed — an eventually consistent read could under-count in-flight
 	// MicroVMs and let acquireMicrovm admit past the limit, or miss a
 	// freshly available placement candidate.
