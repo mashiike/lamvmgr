@@ -164,8 +164,15 @@ func (a *App) runProbeTick(ctx context.Context, tick probeTick) (stopped bool, e
 	// tick (routing it back into claimAndTerminate). updateIdleState's own
 	// vmStateTerminating guard is a separate concern — it only prevents a
 	// concurrent tick's claim, landing mid-callProbe, from reviving this
-	// record; it never re-invokes claimAndTerminate itself.
-	if ok && rec.State == vmStateTerminating {
+	// record; it never re-invokes claimAndTerminate itself. A missing record
+	// is also stopped here, mirroring runProbeLessTick's own !ok handling,
+	// since the probe-driven branch below has no record-missing stop path of
+	// its own.
+	if !ok {
+		slog.DebugContext(ctx, "probe tick: no vm record, stopping tick", "microvm_id", tick.MicrovmID)
+		return true, a.stopProbing(ctx, imageArn, tick.MicrovmID)
+	}
+	if rec.State == vmStateTerminating {
 		return a.claimAndTerminate(ctx, imageArn, tick.MicrovmID, rec, "probe tick: retried terminating microvm")
 	}
 
@@ -366,11 +373,11 @@ const suspendedRecordTTLMargin = 15 * time.Minute
 // suspendedRecordTTLMargin), passed straight through to
 // vmLedger.ClaimIdleForSuspend.
 //
-// Unlike ClaimForTermination's conditional Delete, a successful claim
-// here transitions the ledger record to vmStateSuspended in place rather
-// than removing it, so MicroVM Selection Tier 2 placement
-// (acquireSuspendedMicrovm) can find it later. The existing decision to
-// always delete this MicroVM's schedule on
+// This suspend transition leaves the record in place as a MicroVM Selection
+// Tier 2 placement candidate (acquireSuspendedMicrovm) — a different purpose
+// from ClaimForTermination's own vmStateTerminating transition, which marks
+// the record for deletion once TerminateMicrovm confirms the MicroVM is
+// gone. The existing decision to always delete this MicroVM's schedule on
 // suspend (see probeScheduler.Stop) still holds: recovery from
 // cfg.SuspendMax overrun is delegated entirely to AWS's own native idle
 // policy (see buildIdlePolicy), not to a further lamvmgr-driven tick.

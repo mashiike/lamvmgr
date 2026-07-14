@@ -336,6 +336,42 @@ func TestApp_RunProbeTick(t *testing.T) {
 		}
 	})
 
+	t.Run("probe-driven image, no vm record: stops tracking without calling the probe endpoint", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().ListMicrovmImages(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.ListMicrovmImagesOutput{
+			Items: []types.MicrovmImageSummary{{Name: aws.String("api"), ImageArn: aws.String("arn:api")}},
+		}, nil)
+		client.EXPECT().GetMicrovmImage(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.GetMicrovmImageOutput{
+			Tags: map[string]string{"lamvmgr:probe": "/ping"},
+		}, nil)
+		client.EXPECT().GetMicrovm(gomock.Any(), &lambdamicrovms.GetMicrovmInput{MicrovmIdentifier: aws.String("vm-1")}).Return(&lambdamicrovms.GetMicrovmOutput{
+			State: types.MicrovmStateRunning,
+		}, nil)
+		// No CreateMicrovmAuthToken expectation: gomock fails the test if the
+		// terminating intercept's !ok record falls through to
+		// runProbeDrivenTick's probe call instead of stopping the tick here.
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{}, false, nil)
+		ledger.EXPECT().Delete(gomock.Any(), "arn:api", "vm-1").Return(nil)
+		prober := NewMockprobeScheduler(ctrl)
+		prober.EXPECT().Stop(gomock.Any(), "vm-1").Return(nil)
+
+		app := newTestApp(t, client, AppOptions{ResourceTagPrefix: "lamvmgr:"})
+		app.ledger = ledger
+		app.prober = prober
+
+		stopped, err := app.runProbeTick(context.Background(), probeTick{ImageName: "api", MicrovmID: "vm-1"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !stopped {
+			t.Error("stopped = false, want true")
+		}
+	})
+
 	t.Run("probe-less tick: no vm record, stops tracking without calling the probe endpoint", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
@@ -351,10 +387,10 @@ func TestApp_RunProbeTick(t *testing.T) {
 		// probe-less tick calls the MicroVM at all.
 
 		ledger := NewMockvmLedger(ctrl)
-		// Get is called twice: once by runProbeTick's own terminating
-		// intercept (ahead of the probe-less dispatch), once by
-		// runProbeLessTick itself.
-		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{}, false, nil).Times(2)
+		// Get is called once, by runProbeTick's own terminating intercept
+		// (ahead of the probe-less dispatch): a missing record stops the
+		// tick there, so runProbeLessTick's own Get is never reached.
+		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{}, false, nil)
 		ledger.EXPECT().Delete(gomock.Any(), "arn:api", "vm-1").Return(nil)
 		prober := NewMockprobeScheduler(ctrl)
 		prober.EXPECT().Stop(gomock.Any(), "vm-1").Return(nil)
