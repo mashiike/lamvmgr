@@ -32,6 +32,9 @@ func TestParseCLI(t *testing.T) {
 		if cli.ConfigCacheTTL != 5*time.Minute {
 			t.Errorf("ConfigCacheTTL = %v, want %v", cli.ConfigCacheTTL, 5*time.Minute)
 		}
+		if cli.NotFoundCacheTTL != 10*time.Second {
+			t.Errorf("NotFoundCacheTTL = %v, want %v", cli.NotFoundCacheTTL, 10*time.Second)
+		}
 		if cli.ResourceTagPrefix != "lamvmgr:" {
 			t.Errorf("ResourceTagPrefix = %q, want %q", cli.ResourceTagPrefix, "lamvmgr:")
 		}
@@ -63,6 +66,17 @@ func TestParseCLI(t *testing.T) {
 		}
 	})
 
+	t.Run("--not-found-cache-ttl overrides the default", func(t *testing.T) {
+		t.Parallel()
+		cli, _, err := parseCLI([]string{"--domain-suffix=example.com", "--not-found-cache-ttl=1m"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cli.NotFoundCacheTTL != time.Minute {
+			t.Errorf("NotFoundCacheTTL = %v, want %v", cli.NotFoundCacheTTL, time.Minute)
+		}
+	})
+
 	t.Run("LAMVMGR_AUTO_ENSURE=false disables AutoEnsure", func(t *testing.T) {
 		t.Setenv("LAMVMGR_AUTO_ENSURE", "false")
 
@@ -78,6 +92,7 @@ func TestParseCLI(t *testing.T) {
 	t.Run("can be overridden by environment variables", func(t *testing.T) {
 		t.Setenv("LAMVMGR_DOMAIN_SUFFIX", "example.com")
 		t.Setenv("LAMVMGR_CONFIG_CACHE_TTL", "10m")
+		t.Setenv("LAMVMGR_NOT_FOUND_CACHE_TTL", "30s")
 		t.Setenv("LAMVMGR_DEFAULT_IDLE_TIMEOUT", "30s")
 		t.Setenv("LAMVMGR_RESOURCE_TAG_PREFIX", "custom:")
 		t.Setenv("LAMVMGR_PROBE_INTERVAL", "5m")
@@ -94,6 +109,9 @@ func TestParseCLI(t *testing.T) {
 		}
 		if cli.ConfigCacheTTL != 10*time.Minute {
 			t.Errorf("ConfigCacheTTL = %v, want %v", cli.ConfigCacheTTL, 10*time.Minute)
+		}
+		if cli.NotFoundCacheTTL != 30*time.Second {
+			t.Errorf("NotFoundCacheTTL = %v, want %v", cli.NotFoundCacheTTL, 30*time.Second)
 		}
 		if cli.IdleTimeout == nil || *cli.IdleTimeout != 30*time.Second {
 			t.Errorf("IdleTimeout = %v, want 30s", cli.IdleTimeout)

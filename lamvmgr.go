@@ -81,6 +81,11 @@ type AppOptions struct {
 	// from that image's AWS tags, is cached before being re-resolved.
 	ConfigCacheTTL time.Duration `name:"config-cache-ttl" help:"How long to cache a per-image LifecycleConfig resolved from AWS tags before re-resolving it." default:"5m" env:"LAMVMGR_CONFIG_CACHE_TTL"`
 
+	// NotFoundCacheTTL is how long an image name that failed to resolve
+	// (ErrImageNotFound) is cached before being re-resolved, independently of
+	// ConfigCacheTTL.
+	NotFoundCacheTTL time.Duration `name:"not-found-cache-ttl" help:"How long to cache the result of an image name that failed to resolve before re-resolving it." default:"10s" env:"LAMVMGR_NOT_FOUND_CACHE_TTL"`
+
 	// ProbeInterval is how often runProbeTick fires for a MicroVM that has a
 	// tick (cfg.Probe set, or a positive cfg.IdleTimeout). Fixed
 	// application-wide (not per-image):
@@ -247,7 +252,7 @@ func NewApp(opts AppOptions, client LambdaMicrovmClient, schedulerClient Schedul
 		schedulerClient: schedulerClient,
 		ledger:          ledger,
 		probeInterval:   opts.ProbeInterval,
-		configs:         newImageConfigCache(client, &opts.LifecycleConfig, opts.ResourceTagPrefix, opts.ConfigCacheTTL),
+		configs:         newImageConfigCache(client, &opts.LifecycleConfig, opts.ResourceTagPrefix, opts.ConfigCacheTTL, opts.NotFoundCacheTTL),
 		pollInterval:    microvmRunningPollInterval,
 		internalToken:   internalToken,
 	}
@@ -1113,7 +1118,8 @@ const maxImageConfigCacheEntries = 1024
 // imageConfigCache resolves and caches each MicroVM image's effective
 // LifecycleConfig (base merged with that image's AWS tags) and ARN, keyed
 // by image name. Each entry is fetched lazily on first access and refreshed
-// independently of the others once ttl has elapsed.
+// independently of the others once its TTL (ttl, or notFoundTTL for an
+// ErrImageNotFound result) has elapsed.
 //
 // entries is bounded at maxEntries: once full, adding a new image name
 // evicts one arbitrary existing entry, picked by breaking out of a single
@@ -1124,10 +1130,12 @@ const maxImageConfigCacheEntries = 1024
 // against the (now detached) entry object it already holds, and the next
 // Get for that image name simply creates a fresh entry and resolves again.
 type imageConfigCache struct {
-	client LambdaMicrovmClient
-	base   *LifecycleConfig
-	prefix string
-	ttl    time.Duration
+	client      LambdaMicrovmClient
+	base        *LifecycleConfig
+	prefix      string
+	ttl         time.Duration
+	notFoundTTL time.Duration
+	now         func() time.Time
 
 	mu         sync.Mutex
 	entries    map[string]*imageConfigEntry
@@ -1146,29 +1154,32 @@ type imageConfigEntry struct {
 }
 
 // newImageConfigCache creates an imageConfigCache resolving images via
-// client, applying their tags (read under prefix) onto base, and caching the
-// result for ttl.
-func newImageConfigCache(client LambdaMicrovmClient, base *LifecycleConfig, prefix string, ttl time.Duration) *imageConfigCache {
+// client, applying their tags (read under prefix) onto base, and caching a
+// resolved result for ttl or an ErrImageNotFound result for notFoundTTL.
+func newImageConfigCache(client LambdaMicrovmClient, base *LifecycleConfig, prefix string, ttl time.Duration, notFoundTTL time.Duration) *imageConfigCache {
 	return &imageConfigCache{
-		client:     client,
-		base:       base,
-		prefix:     prefix,
-		ttl:        ttl,
-		entries:    make(map[string]*imageConfigEntry),
-		maxEntries: maxImageConfigCacheEntries,
+		client:      client,
+		base:        base,
+		prefix:      prefix,
+		ttl:         ttl,
+		notFoundTTL: notFoundTTL,
+		now:         time.Now,
+		entries:     make(map[string]*imageConfigEntry),
+		maxEntries:  maxImageConfigCacheEntries,
 	}
 }
 
 // Get returns imageName's effective LifecycleConfig and MicroVM image ARN,
-// reusing the cached value if it is younger than ttl, otherwise resolving it
-// from the image's AWS tags. ErrImageNotFound is cached too, for the same
-// ttl: without this, a Host naming an image that doesn't resolve would
-// re-walk ListMicrovmImages' full pagination on every single request for
-// that name, e.g. under attacker-supplied Host/X-Forwarded-Host values. Any
-// other resolution error (an AWS-side throttling or transient failure, or a
-// tag parsing error) is not cached, so it doesn't pin a genuinely healthy
-// image to that error for the rest of ttl; the entry is dropped so a
-// repeatedly-failing image name doesn't linger in entries either.
+// reusing the cached value if it is younger than its TTL, otherwise
+// resolving it from the image's AWS tags. ErrImageNotFound is cached too,
+// for notFoundTTL (usually short): without this, a Host naming an image
+// that doesn't resolve would re-walk ListMicrovmImages' full pagination on
+// every single request for that name, e.g. under attacker-supplied
+// Host/X-Forwarded-Host values. Any other resolution error (an AWS-side
+// throttling or transient failure, or a tag parsing error) is not cached,
+// so it doesn't pin a genuinely healthy image to that error for the rest of
+// ttl; the entry is dropped so a repeatedly-failing image name doesn't
+// linger in entries either.
 func (c *imageConfigCache) Get(ctx context.Context, imageName string) (*LifecycleConfig, string, error) {
 	c.mu.Lock()
 	entry, ok := c.entries[imageName]
@@ -1187,7 +1198,11 @@ func (c *imageConfigCache) Get(ctx context.Context, imageName string) (*Lifecycl
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	if !entry.loadedAt.IsZero() && time.Since(entry.loadedAt) < c.ttl {
+	ttl := c.ttl
+	if errors.Is(entry.err, ErrImageNotFound) {
+		ttl = c.notFoundTTL
+	}
+	if !entry.loadedAt.IsZero() && c.now().Sub(entry.loadedAt) < ttl {
 		return entry.cfg, entry.imageArn, entry.err
 	}
 
@@ -1202,7 +1217,7 @@ func (c *imageConfigCache) Get(ctx context.Context, imageName string) (*Lifecycl
 	}
 
 	entry.cfg, entry.imageArn, entry.err = cfg, imageArn, err
-	entry.loadedAt = time.Now()
+	entry.loadedAt = c.now()
 	return cfg, imageArn, err
 }
 
