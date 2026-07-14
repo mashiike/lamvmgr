@@ -437,9 +437,15 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // !lifecycleManaged records — so its terminating record just sits inert
 // (never counted by MaxConcurrency, never a placement candidate) until the
 // ledger TTL reclaims it, with the MicroVM itself reclaimed by the native
-// IdlePolicy. Otherwise the MicroVM is marked vmStateIdle instead: it
-// stays RUNNING as a MicroVM Selection Tier 1 placement candidate until
-// runProbeTick's probe-less idle-timeout evaluation terminates it.
+// IdlePolicy. Otherwise the MicroVM is moved to vmStateIdle instead — but
+// only from vmStateActive, and via TransitionState rather than SetState:
+// SetState overwrites State unconditionally (see its own doc comment) and
+// would revive a record a concurrent runProbeTick stale-active auto-release
+// has already claimed into vmStateTerminating during this request's
+// in-flight window (autoReleaseTimeout, consumer.go), handing an
+// already-terminating MicroVM back out as a MicroVM Selection Tier 1
+// placement candidate. TransitionState's own fromState/expectedVersion
+// condition makes this a no-op instead once terminating.
 //
 // ctx is expected to already be a context.WithoutCancel of the original
 // request context (see ServeHTTP's defer): a client disconnecting right
@@ -459,7 +465,16 @@ func (a *App) finishProbeLessRequest(ctx context.Context, imageArn, microvmID st
 		}
 		return
 	}
-	if err := a.ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", time.Now()); err != nil {
+
+	rec, ok, err := a.ledger.Get(ctx, imageArn, microvmID)
+	if err != nil {
+		slog.WarnContext(ctx, "get vm record for probe-less idle transition failed, relying on native idle policy and dynamodb ttl to clean it up", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
+		return
+	}
+	if !ok || rec.State != vmStateActive {
+		return
+	}
+	if err := a.ledger.TransitionState(ctx, imageArn, microvmID, vmStateActive, vmStateIdle, rec.Version, time.Now()); err != nil && !errors.Is(err, errVMRecordClaimLost) {
 		slog.WarnContext(ctx, "set microvm idle failed, relying on native idle policy and dynamodb ttl to clean it up", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
 	}
 }

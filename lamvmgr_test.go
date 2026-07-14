@@ -53,9 +53,9 @@ func (w *cancelOnWriteRecorder) Write(b []byte) (int, error) {
 // way that reaches it. ledger is a fresh, permissive MockvmLedger (AnyTimes()
 // on every method, reporting no vms at all — zero in-flight, no idle or
 // suspended candidates — and accepting every Register/SetState/Delete/
-// ClaimForTermination call, with Get returning a plausible vmStateActive
-// record so finishProbeLessRequest's claimAndTerminate path has something to
-// claim): NewApp requires a non-nil
+// ClaimForTermination/TransitionState call, with Get returning a plausible
+// vmStateActive record so finishProbeLessRequest's claimAndTerminate and
+// idle-transition paths both have something to claim): NewApp requires a non-nil
 // ledger (see its own doc comment), and no test in this file cares about
 // ledger-tracking behavior by default, so every test gets an effectively
 // unlimited MaxConcurrency, no MicroVM Selection Tier 1 candidates, and a
@@ -94,6 +94,7 @@ func newTestApp(t *testing.T, client LambdaMicrovmClient, opts AppOptions) *App 
 	ledger.EXPECT().SetState(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	ledger.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(vmRecord{State: vmStateActive, Version: "test-version"}, true, nil).AnyTimes()
 	ledger.EXPECT().ClaimForTermination(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	ledger.EXPECT().TransitionState(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	ledger.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	app, err := NewApp(opts, client, nil, ledger)
 	if err != nil {
@@ -1747,6 +1748,47 @@ func TestApp_finishProbeLessRequest(t *testing.T) {
 
 		app := &App{client: client, ledger: ledger}
 		app.finishProbeLessRequest(context.Background(), "arn:api", "vm-1", &LifecycleConfig{IdleTimeout: durationPtr(0)}, false)
+	})
+
+	t.Run("idle standby: active record transitions to idle via TransitionState", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{State: vmStateActive, Version: "v1"}, true, nil)
+		ledger.EXPECT().TransitionState(gomock.Any(), "arn:api", "vm-1", vmStateActive, vmStateIdle, "v1", gomock.Any()).Return(nil)
+
+		app := &App{client: client, ledger: ledger}
+		app.finishProbeLessRequest(context.Background(), "arn:api", "vm-1", &LifecycleConfig{IdleTimeout: durationPtr(2 * time.Minute)}, false)
+	})
+
+	t.Run("idle standby: record already terminating is left untouched (not revived)", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		// No TransitionState/SetState expectation: gomock fails the test if
+		// finishProbeLessRequest revives a record a concurrent tick has
+		// already claimed for termination.
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{State: vmStateTerminating, Version: "v1"}, true, nil)
+
+		app := &App{client: client, ledger: ledger}
+		app.finishProbeLessRequest(context.Background(), "arn:api", "vm-1", &LifecycleConfig{IdleTimeout: durationPtr(2 * time.Minute)}, false)
+	})
+
+	t.Run("idle standby: TransitionState losing the claim race is tolerated", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{State: vmStateActive, Version: "v1"}, true, nil)
+		ledger.EXPECT().TransitionState(gomock.Any(), "arn:api", "vm-1", vmStateActive, vmStateIdle, "v1", gomock.Any()).Return(errVMRecordClaimLost)
+
+		app := &App{client: client, ledger: ledger}
+		app.finishProbeLessRequest(context.Background(), "arn:api", "vm-1", &LifecycleConfig{IdleTimeout: durationPtr(2 * time.Minute)}, false)
 	})
 }
 

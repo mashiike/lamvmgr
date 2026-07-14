@@ -184,15 +184,14 @@ type vmLedger interface {
 	// ClaimForTermination attempts an exclusive claim over microvmID's
 	// vmRecord ahead of calling TerminateMicrovm: transitions it to
 	// vmStateTerminating, bumping Version, only if it is still expectedState
-	// at expectedVersion. Used by both the idle-timeout terminate path
-	// (expectedState vmStateIdle) and the stale-active auto-release path
-	// (expectedState vmStateActive). Returns errVMRecordClaimLost if the
-	// condition no longer holds — a concurrent claimant already moved this
-	// record on first — in which case the caller must not terminate it. A
-	// vmStateTerminating record is deleted by the caller only once
-	// TerminateMicrovm itself succeeds (see claimAndTerminate); until then it
-	// survives so a later tick can retry the terminate instead of the
-	// MicroVM silently surviving untracked.
+	// at expectedVersion — the State/Version the caller has just itself
+	// observed (see claimAndTerminate), whatever that State happens to be.
+	// Returns errVMRecordClaimLost if the condition no longer holds — a
+	// concurrent claimant already moved this record on first — in which case
+	// the caller must not terminate it. A vmStateTerminating record is
+	// deleted by the caller only once TerminateMicrovm itself succeeds (see
+	// claimAndTerminate); until then it survives so a later tick can retry
+	// the terminate instead of the MicroVM silently surviving untracked.
 	ClaimForTermination(ctx context.Context, imageArn, microvmID, expectedState, expectedVersion string) error
 
 	// ClaimIdleForSuspend attempts the idle-timeout suspend path's exclusive
