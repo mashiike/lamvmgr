@@ -429,9 +429,15 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // goes through claimAndTerminate — the same claim-before-act path
 // runProbeTick's terminate cases use — rather than an unconditional
 // terminate-then-delete: a MicroVM whose TerminateMicrovm call fails must
-// stay tracked in the ledger (as vmStateTerminating) for a later tick to
-// retry, instead of the ledger record vanishing while the MicroVM keeps
-// running untracked. Otherwise the MicroVM is marked vmStateIdle instead: it
+// stay tracked in the ledger (as vmStateTerminating) instead of the record
+// vanishing while the MicroVM keeps running untracked. Who retries depends
+// on the image: for a lifecycle-managed image (the backendFailed case here)
+// the next tick routes the record back into claimAndTerminate, but a
+// one-shot image (IdleTimeout <= 0) has no tick at all — runProbeTick skips
+// !lifecycleManaged records — so its terminating record just sits inert
+// (never counted by MaxConcurrency, never a placement candidate) until the
+// ledger TTL reclaims it, with the MicroVM itself reclaimed by the native
+// IdlePolicy. Otherwise the MicroVM is marked vmStateIdle instead: it
 // stays RUNNING as a MicroVM Selection Tier 1 placement candidate until
 // runProbeTick's probe-less idle-timeout evaluation terminates it.
 //
