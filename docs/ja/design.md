@@ -20,6 +20,7 @@ lamvmgr が保つ観測可能な契約は「warm な MicroVM は速く応答す�
 | Active | RUNNING | 不可(1 リクエスト = 1 MicroVM) | リクエスト処理中、または probe が busy と報告 |
 | Idle | RUNNING | **可(MicroVM Selection Tier 1)** | warm standby。起動コストゼロで再利用可能 |
 | Suspended | SUSPENDED | **可(MicroVM Selection Tier 2)** | スナップショット済み。`suspend-max > 0` の image でのみ存在 |
+| Terminating | RUNNING(退役処理中) | 不可 | termination claim 済み。`TerminateMicrovm` の完了待ち |
 | Terminated | TERMINATED | 不可 | 消滅。台帳レコードは削除される |
 
 lamvmgr は Lambda 実行環境の類推を保ちます: **1 つの MicroVM は同時に 1 つの in-flight リクエストだけを処理する。** ある image の唯一の MicroVM が busy のときに別のリクエストが来たら、Lambda が sandbox を増やすのと全く同じく新しい MicroVM を起動します — busy な MicroVM への相乗りはありません。次のリクエストで *idle* な MicroVM を再利用するのが warm-start に相当し、推奨されます。*busy* なものの再利用はしません。
@@ -77,8 +78,7 @@ lamvmgr は DynamoDB テーブル **1 つ**(デフォルト名 `lamvmgr`)を必�
 - **`SetState`** — 呼び出し側が既に所有するレコード(登録直後 or claim 直後)を遷移させる。楽観的 version チェックでガードし、競合時はリトライする。レコードが既に存在しなければ no-op — 消えたレコードを再生成することはない。
 - **`TransitionState`** — tick の観測条件付き遷移(active↔idle): version 不一致時はリトライせず *諦める* 条件付き更新。tick が並行 claim の移動済み状態を上書きしないようにする。
 - **`AcquireIdle` / `AcquireSuspended`** — MicroVM Selection Tier 1 / MicroVM Selection Tier 2 の claim: 条件付きの idle→active / suspended→active 更新。`AcquireSuspended` は suspend 時に短縮された `ExpiresAt` を `CreatedAt` + 8h へ復元する。
-- **`ClaimForTermination` / `ClaimIdleForSuspend`** — tick の退役 claim: 条件付き削除(still-idle *または* stale-active レコードに対して) / 条件付き suspend(still-idle レコードに対して)。
-- **`Restore`** — claim 後の `TerminateMicrovm` が失敗したときの補償: 削除済みレコードを `attribute_not_exists` ガード付きで再作成し、次の tick が退役をリトライできるようにする。
+- **`ClaimForTermination` / `ClaimIdleForSuspend`** — tick の退役 claim: 条件付きで Terminating へ遷移(still-idle *または* stale-active レコードに対して) / 条件付き suspend(still-idle レコードに対して)。`ClaimForTermination` は削除ではなく遷移なので、claim 後の `TerminateMicrovm` が失敗しても Terminating レコードはそのまま残り、次の tick が同じ claim を再アファームしてリトライできる。台帳レコードの削除は `TerminateMicrovm` 成功後(または対象 MicroVM が既に消えている場合)にのみ行う。
 - **`List`** — image の全レコードを強整合 Query 1 回で返す。同時実行ゲートの in-flight 数(Provisioning + Active)と配置 MicroVM Selection Tier の候補(Idle / Suspended)は、呼び出し側がこの 1 スナップショットから導出する。
 
 in-flight 数は単に Provisioning または Active のレコード数です。Idle と Suspended のレコードは warm/待機中として数えません — Lambda が warm sandbox を数えないのと同じ意味論です。
@@ -94,7 +94,7 @@ in-flight 数は単に Provisioning または Active のレコード数です。
 idle になりうる MicroVM(`idle-timeout > 0`)に対し、lamvmgr は Producer/Consumer に分割された周期 tick を駆動します:
 
 - **Producer — `probeScheduler`。** Lambda では `eventBridgeProbeScheduler` が MicroVM ごとに 1 つの EventBridge Schedule を作成し、稼働中の Lambda を invoke する。その invocation は lamvmgr 自身の内部 API(`/internal/probe`)へのリクエストとして解釈され、プロセスごとのトークン(`X-Lamvmgr-Internal-Token`)で認証される。schedule は MicroVM が Active に到達した後に作成され(tick が provisioning→active 遷移と競合しないように)、MicroVM が running-idle の世界を離れる(terminate または suspend)ときに削除される。Lambda 外(ローカル開発、および将来の ECS Fargate + ALB 常駐運用)では `reconcileScheduler` が per-VM の tick 所有権を持たない: 1 プロセスにつき 1 本のループが `--probe-interval` ごとに台帳全体を Scan し、見つけたレコードすべてに対して `runProbeTick` を回す。複数プロセスが同時に動いていても、各ラウンドは同じテーブル上のリース item を条件付き書き込みで奪い合い、勝者だけがそのラウンドの Scan+reconcile を実行する(敗者はスキップ)。
-- **Consumer — `App.runProbeTick`。** 各 tick はまず MicroVM の AWS 状態を読み、reconcile する: TERMINATED または消失は陳腐化した台帳レコードと schedule を畳む。SUSPENDED は手を出さずネイティブ自身の回復(と DynamoDB TTL)に委ねる。過渡状態は次の tick を待つ。RUNNING な MicroVM は次に idle-timeout の評価に進み、`Probe` の有無で分岐する:
+- **Consumer — `App.runProbeTick`。** 各 tick はまず MicroVM の AWS 状態を読み、reconcile する: TERMINATED または消失は陳腐化した台帳レコードと schedule を畳む。SUSPENDED は手を出さずネイティブ自身の回復(と DynamoDB TTL)に委ねる。過渡状態は次の tick を待つ。RUNNING な MicroVM は、台帳レコードが既に Terminating なら(前回の claim 後 `TerminateMicrovm` が失敗した場合)idle-timeout の評価より先にそのまま退役処理をリトライする。それ以外は idle-timeout の評価に進み、`Probe` の有無で分岐する:
   - **probe あり**: probe エンドポイントを呼び、Healthy/Busy を観測し、台帳を更新する — Busy なら Active のまま、Healthy なら Idle へ移す(idle ストリークの起点を記録)。これが、レスポンスは完了したがバックグラウンド処理が続いている MicroVM を busy として数え続ける仕組みである。
   - **probe なし**: 台帳だけを読み、MicroVM を一切呼ばない。Active レコードは通常その `ServeHTTP` の完了に任せるが、`autoReleaseTimeout` を超えて stale になったもの(claim を解放しないまま死んだリクエスト — [Auto-release](#並行制御)参照)は回収する。Idle レコードは退役を評価する。
 

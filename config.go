@@ -36,16 +36,22 @@ type LifecycleConfig struct {
 	// requests only.
 	Probe *string `lamvmgrtag:"probe" name:"probe" help:"Probe path asking a MicroVM whether it is busy or idle. Unset means idle is judged by in-flight requests only." env:"PROBE"`
 
-	// IdleTimeout is the duration a probe-configured MicroVM may continuously
-	// report Healthy (idle) before runProbeTick terminates it; 0 means it is
-	// terminated on the very first Healthy observation. It only has this
-	// effect when Probe is also set — a MicroVM with no Probe is terminated
-	// synchronously by ServeHTTP right after proxying instead, regardless of
-	// IdleTimeout. buildIdlePolicy also derives the native IdlePolicy safety
-	// valve's MaxIdleDurationSeconds from it (see that function's own doc
-	// comment), applied to every MicroVM regardless of whether Probe is set.
-	// NewApp guarantees this is never nil, the same as AuthTokenTTL.
-	IdleTimeout *time.Duration `lamvmgrtag:"idle-timeout" name:"idle-timeout" default:"2m" help:"Idle duration (per Probe) before a MicroVM is terminated; 0 terminates on the first Healthy observation." env:"IDLE_TIMEOUT"`
+	// IdleTimeout is how long a MicroVM may stay idle — Healthy, for a
+	// probe-configured image; response-completed, for a probe-less one —
+	// before it is retired (see idleShouldTerminate, retireIdle):
+	// terminated outright, or suspended first if SuspendMax is also
+	// positive. 0 means it is retired the moment it would go idle: a
+	// probe-configured MicroVM on its very first Healthy observation, and a
+	// probe-less one synchronously by ServeHTTP right after proxying
+	// (finishProbeLessRequest) rather than through a later tick. A positive
+	// IdleTimeout applies the same way regardless of Probe: the MicroVM is
+	// marked idle and left to runProbeTick's idle-timeout evaluation,
+	// becoming a MicroVM Selection Tier 1 reuse candidate in the meantime.
+	// buildIdlePolicy also derives the native IdlePolicy safety valve's
+	// MaxIdleDurationSeconds from it (see that function's own doc comment),
+	// applied to every MicroVM regardless of whether Probe is set. NewApp
+	// guarantees this is never nil, the same as AuthTokenTTL.
+	IdleTimeout *time.Duration `lamvmgrtag:"idle-timeout" name:"idle-timeout" default:"2m" help:"Idle duration before a MicroVM is retired (terminated, or suspended first if suspend-max is also set); 0 retires it the moment it would go idle." env:"IDLE_TIMEOUT"`
 
 	// AuthTokenTTL is how long a CreateMicrovmAuthToken-issued token stays
 	// valid. AWS requires this and caps it at 60 minutes.

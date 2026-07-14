@@ -22,8 +22,7 @@ const reconcileConcurrency = 16
 const reconcileTickLeaseMargin = 30 * time.Second
 
 // reconcileScheduler implements probeScheduler for non-Lambda runs (local
-// dev today, ECS Fargate + ALB later — see
-// my-local/PLAN-2026-07-11-reconcile-tick.md) by replacing per-VM tick
+// dev today, ECS Fargate + ALB later) by replacing per-VM tick
 // ownership with a single anti-entropy loop: every interval, it attempts
 // vmLedger.ClaimTick's TICK#ALL lease, and only the round's winner calls
 // vmLedger.ScanAll and runs `run` (App.runProbeTick) against every record —

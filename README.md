@@ -56,7 +56,7 @@ Configuration is two-layered: CLI flags/environment variables set deploy-wide de
 | `--domain-suffix` | `LAMVMGR_DOMAIN_SUFFIX` | *(required)* | Hostname suffix stripped to resolve the MicroVM image name, e.g. `example.com` for `<image>.example.com` |
 | `--default-trigger` | `LAMVMGR_DEFAULT_TRIGGER` | `none` | Entry point allowed to acquire an image's MicroVMs: `none` (HTTP requests get 404) or `http`. Per-image override: tag `lamvmgr:trigger` |
 | `--default-probe` | `LAMVMGR_DEFAULT_PROBE` | *(unset)* | Probe path asking a MicroVM whether it is busy or idle; unset means idle is judged by in-flight requests only. Per-image override: tag `lamvmgr:probe` |
-| `--default-idle-timeout` | `LAMVMGR_DEFAULT_IDLE_TIMEOUT` | `2m` | Idle duration before a MicroVM is terminated; `0` terminates on the first idle observation. Per-image override: tag `lamvmgr:idle-timeout` |
+| `--default-idle-timeout` | `LAMVMGR_DEFAULT_IDLE_TIMEOUT` | `2m` | Idle duration before a MicroVM is retired (terminated, or suspended first if `suspend-max` is also set); `0` retires it the moment it would go idle. Per-image override: tag `lamvmgr:idle-timeout` |
 | `--default-auth-token-ttl` | `LAMVMGR_DEFAULT_AUTH_TOKEN_TTL` | `15m` | MicroVM auth token lifetime (1m-60m). Per-image override: tag `lamvmgr:auth-token-ttl` |
 | `--default-execution-role-arn` | `LAMVMGR_DEFAULT_EXECUTION_ROLE_ARN` | *(unset)* | IAM role ARN assumed by the MicroVM during execution; unset uses the image's own default execution role. Per-image override: tag `lamvmgr:execution-role-arn` |
 | `--default-max-concurrency` | `LAMVMGR_DEFAULT_MAX_CONCURRENCY` | `10000` | Maximum MicroVMs concurrently executing a request for an image; exceeding it returns 429 (no queueing). Per-image override: tag `lamvmgr:max-concurrency` |
@@ -94,7 +94,10 @@ An invalid `lamvmgr:trigger` value (a tag typo, say) fails closed to `none` rath
 
 - **1 MicroVM = 1 in-flight request**, the same model as a Lambda execution environment. A busy MicroVM never shares a request with another; a new request while it's busy launches a new MicroVM.
 - Placement tries, in order: **MicroVM Selection Tier 1** reuse an idle MicroVM (~0s) → **MicroVM Selection Tier 2** resume a suspended MicroVM (~1s, only for images with `suspend-max > 0`) → **MicroVM Selection Tier 3** launch a fresh one (~2s).
-- **Probe-driven vs. probe-less idle detection**: if `probe` is set, lamvmgr periodically calls that path on the MicroVM to tell Busy from Healthy(idle); if unset (probe-less), a MicroVM is considered idle as soon as its response is sent, and is retired right away — this is a supported, permanent mode, not a fallback.
+- **Probe-driven vs. probe-less idle detection**: if `probe` is set, lamvmgr periodically calls that path on the MicroVM to tell Busy from Healthy(idle); if unset (probe-less), a MicroVM is considered idle as soon as its response is sent — this is a supported, permanent mode, not a fallback. Either way, what happens once a MicroVM goes idle depends only on `idle-timeout`/`suspend-max`, not on whether probing is used:
+  - `idle-timeout: 0`: retired (terminated) immediately — a one-shot MicroVM, never reused
+  - `idle-timeout` set, `suspend-max: 0` (default): stays idle and reusable (MicroVM Selection Tier 1) until `idle-timeout` elapses, then terminates
+  - `idle-timeout` set, `suspend-max` also set: stays idle and reusable until `idle-timeout` elapses, then suspends (resumable via MicroVM Selection Tier 2) until `suspend-max` elapses, then terminates
 - **`trigger`** (default `none`) gates whether an incoming HTTP request may reach an image at all: only an image explicitly tagged `trigger=http` is reachable through the proxy; an unset or invalid value fails closed to `none` (404).
 
 See [docs/en/design.md](docs/en/design.md) for the full lifecycle model, ledger schema, and concurrency design.
@@ -104,6 +107,7 @@ See [docs/en/design.md](docs/en/design.md) for the full lifecycle model, ledger 
 - **lamvmgr has no authentication of its own.** Put authentication in front of it — e.g. a Function URL's `AuthType`, CloudFront, or a WAF — or handle it in the MicroVM application itself.
 - **lamvmgr trusts the `X-Forwarded-Host` header** to resolve the target image (see [Configuration](#configuration)). Whatever reverse proxy sits in front of lamvmgr must normalize/set this header itself; do not let it pass through unvalidated from an external caller.
 - **`--default-max-concurrency` (default `10000`) is a soft, best-effort limit**, not a hard admission-control gate: under concurrent bursts it can transiently be exceeded. Since every request beyond an image's warm/suspended capacity launches a newly billed MicroVM, set this considerably lower than the default in production to bound cost.
+- **An unknown subdomain (a well-formed image name that doesn't actually exist) triggers a `ListMicrovmImages` call** — a Lambda control-plane API with an account-wide shared rate limit — to resolve it. The result (including "not found") is cached, but cycling through more distinct names than the cache holds (1024 entries) invalidates the cache and forces an API call on every request. This resolution happens before the `trigger` check, so `trigger=none` does not protect against it. Put rate limiting, not just authentication, in front of lamvmgr (CloudFront + WAF, a Function URL's `AuthType`, etc.).
 
 ## Required AWS resources
 
