@@ -14,6 +14,8 @@ paths:
 
 配置(MicroVM Selection Tier 1/2 の再利用・resume)も tick(退役: terminate/suspend)も、`RunMicrovm` / `ResumeMicrovm` / `SuspendMicrovm` / `TerminateMicrovm` を呼ぶ**前に**必ず台帳レコードへの条件付き書き込み(`State` と `Version` の一致)に勝つ。この順序を逆にする、あるいは「先に AWS 側を操作してから台帳を更新する」形に書き換えると、tick が畳んでいる最中の MicroVM へ配置がプロキシを開始する競合状態が起こり得る。新しい claim 系メソッドを足すときは既存の `AcquireIdle` / `AcquireSuspended` / `ClaimForTermination` / `ClaimIdleForSuspend` と同じ「条件付き書き込みに勝った側だけが実体に触れる」形を踏襲すること。
 
+唯一の例外は `finishProbeLessRequest`(lamvmgr.go)の terminate 分岐で、`Get` 自体がエラーになり version を取得できなかったときの one-shot(`*cfg.IdleTimeout <= 0`)フォールバックのみ。ここは claim-before-act を経ずに `terminateMicrovm` + 無条件 `deleteVMRecord` を best-effort で行う。安全な理由は「one-shot image には tick が無く(`lifecycleManaged` が false)、`vmStateActive` の one-shot レコードを触る並行主体が構造的に存在しない(配置は idle/suspended のみを対象)」ため。tick が無いので Get 失敗を後で拾う経路も無く、放置すると幽霊 active が MaxConcurrency を 8h TTL まで食い続ける。lifecycle-managed(`IdleTimeout > 0`)側は tick(stale-active auto-release)が backstop になるので、この例外を広げないこと。
+
 ## `Version` を単調カウンタに変えない(ABA 問題)
 
 `Version` は ULID(`store.go`)で、カウンタ的な採番に変更してはいけない。delete→re-create を経ると、単調カウンタは同じ値に戻り得る(ABA 問題)。そうなると、既に消えた古いレコードに対して読んだ「期待 version」が、生まれ変わった別のレコードにたまたま一致して version チェックをすり抜けてしまう。ULID はグローバル一意かつ時刻順なので、レコードの生死の境界を越えて偶然一致することがない。

@@ -437,8 +437,18 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // !lifecycleManaged records — so its terminating record just sits inert
 // (never counted by MaxConcurrency, never a placement candidate) until the
 // ledger TTL reclaims it, with the MicroVM itself reclaimed by the native
-// IdlePolicy. Otherwise the MicroVM is moved to vmStateIdle instead — but
-// only from vmStateActive, and via TransitionState rather than SetState:
+// IdlePolicy. That same tick-less gap means a one-shot image's ledger.Get
+// call above failing outright leaves nothing to notice the record stuck at
+// vmStateActive until the 8h TTL, still counted by MaxConcurrency long after
+// the MicroVM itself is gone; since a one-shot image's active record has no
+// concurrent claimant (placement only ever targets idle/suspended records),
+// this case instead falls back to an unconditional terminateMicrovm plus
+// deleteVMRecord, skipping claim-before-act altogether. A lifecycle-managed
+// image's backendFailed case hitting the same Get failure has no such
+// urgency — its next tick's stale-active auto-release is the backstop — so
+// it just logs and returns as before. Otherwise the MicroVM is moved to
+// vmStateIdle instead — but only from vmStateActive, and via TransitionState
+// rather than SetState:
 // SetState overwrites State unconditionally (see its own doc comment) and
 // would revive a record a concurrent runProbeTick stale-active auto-release
 // has already claimed into vmStateTerminating during this request's
@@ -454,7 +464,12 @@ func (a *App) finishProbeLessRequest(ctx context.Context, imageArn, microvmID st
 	if *cfg.IdleTimeout <= 0 || backendFailed {
 		rec, ok, err := a.ledger.Get(ctx, imageArn, microvmID)
 		if err != nil {
-			slog.WarnContext(ctx, "get vm record for probe-less termination failed", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
+			if *cfg.IdleTimeout <= 0 {
+				a.terminateMicrovm(ctx, microvmID)
+				a.deleteVMRecord(ctx, imageArn, microvmID)
+			} else {
+				slog.WarnContext(ctx, "get vm record for probe-less termination failed", "image_arn", imageArn, "microvm_id", microvmID, "error", err)
+			}
 			return
 		}
 		if !ok {

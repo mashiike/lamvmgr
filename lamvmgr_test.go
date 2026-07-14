@@ -1750,6 +1750,54 @@ func TestApp_finishProbeLessRequest(t *testing.T) {
 		app.finishProbeLessRequest(context.Background(), "arn:api", "vm-1", &LifecycleConfig{IdleTimeout: durationPtr(0)}, false)
 	})
 
+	t.Run("one-shot: ledger.Get failure falls back to unconditional terminate and delete", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().TerminateMicrovm(gomock.Any(), &lambdamicrovms.TerminateMicrovmInput{
+			MicrovmIdentifier: aws.String("vm-1"),
+		}).Return(&lambdamicrovms.TerminateMicrovmOutput{}, nil)
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{}, false, errors.New("boom"))
+		ledger.EXPECT().Delete(gomock.Any(), "arn:api", "vm-1").Return(nil)
+
+		app := &App{client: client, ledger: ledger}
+		app.finishProbeLessRequest(context.Background(), "arn:api", "vm-1", &LifecycleConfig{IdleTimeout: durationPtr(0)}, false)
+	})
+
+	t.Run("one-shot: ledger.Get failure fallback still deletes the record even when TerminateMicrovm fails", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().TerminateMicrovm(gomock.Any(), &lambdamicrovms.TerminateMicrovmInput{
+			MicrovmIdentifier: aws.String("vm-1"),
+		}).Return(nil, errors.New("terminate boom"))
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{}, false, errors.New("get boom"))
+		ledger.EXPECT().Delete(gomock.Any(), "arn:api", "vm-1").Return(nil)
+
+		app := &App{client: client, ledger: ledger}
+		app.finishProbeLessRequest(context.Background(), "arn:api", "vm-1", &LifecycleConfig{IdleTimeout: durationPtr(0)}, false)
+	})
+
+	t.Run("lifecycle-managed backendFailed: ledger.Get failure logs and returns, relying on the next tick's stale-active auto-release", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		// No TerminateMicrovm expectation: gomock fails the test if
+		// finishProbeLessRequest falls back to an unconditional terminate for
+		// a lifecycle-managed image, whose tick already backstops this case.
+
+		ledger := NewMockvmLedger(ctrl)
+		ledger.EXPECT().Get(gomock.Any(), "arn:api", "vm-1").Return(vmRecord{}, false, errors.New("boom"))
+		// No Delete expectation: same reasoning as above.
+
+		app := &App{client: client, ledger: ledger}
+		app.finishProbeLessRequest(context.Background(), "arn:api", "vm-1", &LifecycleConfig{IdleTimeout: durationPtr(2 * time.Minute)}, true)
+	})
+
 	t.Run("idle standby: active record transitions to idle via TransitionState", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
