@@ -46,13 +46,15 @@ const reconcileTickLeaseMargin = 30 * time.Second
 // Selection Tier 1 reuse needs no special case either, for the same
 // reason: every ledger record is swept every round regardless of who placed it or when. Only
 // StopAll does anything: it cancels the loop goroutine
-// newReconcileScheduler started.
+// newReconcileScheduler started and blocks until it, and any round in
+// flight, has finished.
 type reconcileScheduler struct {
 	ledger   vmLedger
 	interval time.Duration
 	run      func(context.Context, probeTick) (bool, error)
 	ownerID  string
 	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 // newReconcileScheduler starts the reconcile loop goroutine immediately —
@@ -69,6 +71,7 @@ func newReconcileScheduler(rootCtx context.Context, ledger vmLedger, interval ti
 		run:      run,
 		ownerID:  ulid.Make().String(),
 		cancel:   cancel,
+		done:     make(chan struct{}),
 	}
 	go s.loop(ctx)
 	return s
@@ -78,6 +81,7 @@ func newReconcileScheduler(rootCtx context.Context, ledger vmLedger, interval ti
 // by a child context with an s.interval deadline, so a round that can't
 // finish within one tick interval doesn't delay the next one indefinitely.
 func (s *reconcileScheduler) loop(ctx context.Context) {
+	defer close(s.done)
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
 
@@ -143,5 +147,11 @@ func (s *reconcileScheduler) Start(context.Context, string, string) error { retu
 // doc comment.
 func (s *reconcileScheduler) Stop(context.Context, string) error { return nil }
 
-// StopAll implements probeScheduler by canceling the loop goroutine.
-func (s *reconcileScheduler) StopAll() { s.cancel() }
+// StopAll implements probeScheduler by canceling the loop goroutine and
+// blocking until it returns, so a round already in flight when StopAll is
+// called is drained rather than left running against a canceled context
+// after StopAll has returned.
+func (s *reconcileScheduler) StopAll() {
+	s.cancel()
+	<-s.done
+}
