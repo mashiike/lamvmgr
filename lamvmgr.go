@@ -81,10 +81,10 @@ type AppOptions struct {
 	// from that image's AWS tags, is cached before being re-resolved.
 	ConfigCacheTTL time.Duration `name:"config-cache-ttl" help:"How long to cache a per-image LifecycleConfig resolved from AWS tags before re-resolving it." default:"5m" env:"LAMVMGR_CONFIG_CACHE_TTL"`
 
-	// NotFoundCacheTTL is how long an image name that failed to resolve
+	// NotFoundCacheTTL is how long an image name that was not found
 	// (ErrImageNotFound) is cached before being re-resolved, independently of
 	// ConfigCacheTTL.
-	NotFoundCacheTTL time.Duration `name:"not-found-cache-ttl" help:"How long to cache the result of an image name that failed to resolve before re-resolving it." default:"10s" env:"LAMVMGR_NOT_FOUND_CACHE_TTL"`
+	NotFoundCacheTTL time.Duration `name:"not-found-cache-ttl" help:"How long to cache an image name that was not found before re-resolving it." default:"10s" env:"LAMVMGR_NOT_FOUND_CACHE_TTL"`
 
 	// ProbeInterval is how often runProbeTick fires for a MicroVM that has a
 	// tick (cfg.Probe set, or a positive cfg.IdleTimeout). Fixed

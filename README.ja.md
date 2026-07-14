@@ -64,7 +64,7 @@ curl -H "X-Forwarded-Host: <image>.lamvmgr.test" http://localhost:8080/
 | `--default-suspend-max` | `LAMVMGR_DEFAULT_SUSPEND_MAX` | `0` | idleなMicroVMがSuspended状態に留まれる最大時間。`0`はSuspendedステージ自体を無効化。per-image上書き: タグ`lamvmgr:suspend-max` |
 | `--resource-tag-prefix` | `LAMVMGR_RESOURCE_TAG_PREFIX` | `lamvmgr:` | 各per-imageタグキーに付与するプレフィクス |
 | `--config-cache-ttl` | `LAMVMGR_CONFIG_CACHE_TTL` | `5m` | AWSタグから解決したper-imageの`LifecycleConfig`を再解決までキャッシュする時間 |
-| `--not-found-cache-ttl` | `LAMVMGR_NOT_FOUND_CACHE_TTL` | `10s` | 解決に失敗したimage名を再解決までキャッシュする時間 |
+| `--not-found-cache-ttl` | `LAMVMGR_NOT_FOUND_CACHE_TTL` | `10s` | 見つからなかったimage名を再解決までキャッシュする時間 |
 | `--probe-interval` | `LAMVMGR_PROBE_INTERVAL` | `1m` | probe設定されたMicroVMをprobeする間隔。Lambda実行時はEventBridge Schedulerが扱える最も近い値に調整される |
 | `--scheduler-group-name` | `LAMVMGR_SCHEDULER_GROUP_NAME` | `lamvmgr` | probeスケジュールを作成するEventBridge Schedulerのschedule group |
 | `--scheduler-role-arn` | `LAMVMGR_SCHEDULER_ROLE_ARN` | *(未設定)* | EventBridge Schedulerがprobe tickのためにこの関数を呼び出す際に引き受けるIAMロールARN。`probe`を使うimageがある場合のみ必須 |
