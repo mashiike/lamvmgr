@@ -8,10 +8,8 @@ import (
 func TestLifecycleConfig_ApplyTags(t *testing.T) {
 	t.Parallel()
 
-	probe := "/base-ping"
 	idleTimeout := time.Minute
 	base := &LifecycleConfig{
-		Probe:        &probe,
 		IdleTimeout:  &idleTimeout,
 		AuthTokenTTL: durationPtr(15 * time.Minute),
 	}
@@ -21,9 +19,6 @@ func TestLifecycleConfig_ApplyTags(t *testing.T) {
 		merged, err := base.ApplyTags("lamvmgr:", nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
-		}
-		if merged.Probe != base.Probe {
-			t.Errorf("Probe = %v, want %v", merged.Probe, base.Probe)
 		}
 		if merged.IdleTimeout != base.IdleTimeout {
 			t.Errorf("IdleTimeout = %v, want %v", merged.IdleTimeout, base.IdleTimeout)
@@ -36,18 +31,12 @@ func TestLifecycleConfig_ApplyTags(t *testing.T) {
 	t.Run("tags under prefix override base per field", func(t *testing.T) {
 		t.Parallel()
 		tags := map[string]string{
-			"lamvmgr:probe":              "/override-ping",
 			"lamvmgr:idle-timeout":       "30m",
 			"lamvmgr:execution-role-arn": "arn:aws:iam::123456789012:role/override",
-			"lamvmgr:trigger":            TriggerHTTP,
-			"lamvmgr:max-concurrency":    "5",
 		}
 		merged, err := base.ApplyTags("lamvmgr:", tags)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
-		}
-		if merged.Probe == nil || *merged.Probe != "/override-ping" {
-			t.Errorf("Probe = %v, want /override-ping", merged.Probe)
 		}
 		if merged.IdleTimeout == nil || *merged.IdleTimeout != 30*time.Minute {
 			t.Errorf("IdleTimeout = %v, want 30m", merged.IdleTimeout)
@@ -57,12 +46,6 @@ func TestLifecycleConfig_ApplyTags(t *testing.T) {
 		}
 		if merged.ExecutionRoleArn == nil || *merged.ExecutionRoleArn != "arn:aws:iam::123456789012:role/override" {
 			t.Errorf("ExecutionRoleArn = %v, want arn:aws:iam::123456789012:role/override", merged.ExecutionRoleArn)
-		}
-		if merged.Trigger == nil || *merged.Trigger != TriggerHTTP {
-			t.Errorf("Trigger = %v, want %v", merged.Trigger, TriggerHTTP)
-		}
-		if merged.MaxConcurrency != 5 {
-			t.Errorf("MaxConcurrency = %d, want 5", merged.MaxConcurrency)
 		}
 	})
 
@@ -74,28 +57,6 @@ func TestLifecycleConfig_ApplyTags(t *testing.T) {
 		}
 		if merged.IdleTimeout != base.IdleTimeout {
 			t.Errorf("IdleTimeout = %v, want unchanged %v", merged.IdleTimeout, base.IdleTimeout)
-		}
-	})
-
-	t.Run("max_concurrency accepts a negative value (resolveMaxConcurrency clamps it later, not ApplyTags)", func(t *testing.T) {
-		t.Parallel()
-		merged, err := base.ApplyTags("lamvmgr:", map[string]string{"lamvmgr:max-concurrency": "-1"})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if merged.MaxConcurrency != -1 {
-			t.Errorf("MaxConcurrency = %d, want -1", merged.MaxConcurrency)
-		}
-	})
-
-	t.Run("max_concurrency accepts 0 (resolveMaxConcurrency clamps it later, not ApplyTags)", func(t *testing.T) {
-		t.Parallel()
-		merged, err := base.ApplyTags("lamvmgr:", map[string]string{"lamvmgr:max-concurrency": "0"})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if merged.MaxConcurrency != 0 {
-			t.Errorf("MaxConcurrency = %d, want 0", merged.MaxConcurrency)
 		}
 	})
 
@@ -125,34 +86,33 @@ func TestLifecycleConfig_ApplyTags(t *testing.T) {
 
 	t.Run("tags without the prefix are ignored", func(t *testing.T) {
 		t.Parallel()
-		merged, err := base.ApplyTags("lamvmgr:", map[string]string{"probe": "/no-prefix-ping"})
+		merged, err := base.ApplyTags("lamvmgr:", map[string]string{"idle-timeout": "45m"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if merged.Probe != base.Probe {
-			t.Errorf("Probe = %v, want unchanged %v", merged.Probe, base.Probe)
+		if merged.IdleTimeout != base.IdleTimeout {
+			t.Errorf("IdleTimeout = %v, want unchanged %v", merged.IdleTimeout, base.IdleTimeout)
 		}
 	})
 
 	t.Run("empty prefix uses tag names directly", func(t *testing.T) {
 		t.Parallel()
-		merged, err := base.ApplyTags("", map[string]string{"probe": "/no-prefix-ping"})
+		merged, err := base.ApplyTags("", map[string]string{"idle-timeout": "45m"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if merged.Probe == nil || *merged.Probe != "/no-prefix-ping" {
-			t.Errorf("Probe = %v, want /no-prefix-ping", merged.Probe)
+		if merged.IdleTimeout == nil || *merged.IdleTimeout != 45*time.Minute {
+			t.Errorf("IdleTimeout = %v, want 45m", merged.IdleTimeout)
 		}
 	})
 
 	t.Run("does not mutate base", func(t *testing.T) {
 		t.Parallel()
-		overrideProbe := "/mutation-check"
-		_, err := base.ApplyTags("lamvmgr:", map[string]string{"lamvmgr:probe": overrideProbe})
+		_, err := base.ApplyTags("lamvmgr:", map[string]string{"lamvmgr:idle-timeout": "45m"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if base.Probe != &probe || *base.Probe != "/base-ping" {
+		if base.IdleTimeout != &idleTimeout || *base.IdleTimeout != time.Minute {
 			t.Errorf("base was mutated: %+v", base)
 		}
 	})
@@ -170,11 +130,4 @@ func TestLifecycleConfig_ApplyTags(t *testing.T) {
 		}
 	})
 
-	t.Run("non-numeric max_concurrency is an error", func(t *testing.T) {
-		t.Parallel()
-		_, err := base.ApplyTags("lamvmgr:", map[string]string{"lamvmgr:max-concurrency": "not-a-number"})
-		if err == nil {
-			t.Fatal("expected error, got nil")
-		}
-	})
 }

@@ -17,6 +17,8 @@ paths:
 
 ## ポインタ型フィールドの非nil契約
 
-`AuthTokenTTL` / `IdleTimeout` / `DrainHeadroom` / `SuspendMax` の4つは、`NewApp` が nil を弾く(non-nil を保証する)。本番コードはこれらを `*cfg.IdleTimeout` のように nil チェックなしで直接デリファレンスするため、新しいポインタ型フィールドを「デリファレンス前提」で追加するなら `NewApp` に nil ガードを足す。`Trigger` / `Probe` / `ExecutionRoleArn` は nil 許容(使う側が `cfg.X == nil` か `aws.ToString` でガード)。
+`AuthTokenTTL` / `IdleTimeout` / `SuspendMax` の3つは、`NewApp` が nil を弾く(non-nil を保証する)。本番コードはこれらを `*cfg.IdleTimeout` のように nil チェックなしで直接デリファレンスするため、新しいポインタ型フィールドを「デリファレンス前提」で追加するなら `NewApp` に nil ガードを足す。`Probe` / `ExecutionRoleArn` は nil 許容(使う側が `cfg.X == nil` か `aws.ToString` でガード)。
 
-無効値の扱いは非対称なので踏襲する: `resolveMaxConcurrency` は無効値を**寛容なデフォルト**にフォールバック(warning + 1)、`resolveTrigger` は**安全側の `none`** にフォールバック(fail-closed、タグの typo で意図せず受理しないため)。
+## mirage型ピボットで撤去したフィールド(2026-07-15)
+
+`MaxConcurrency`(同時実行数制限・429)と`DrainHeadroom`(アイドルVM再利用時の残り寿命ガード)は、配置(MicroVM Selection Tier 1/2)そのものが無くなったため撤去した。`Trigger`(HTTPトリガーの有無)も同じピボットで撤去済み。`DrainHeadroom`が担っていた「環境の最大寿命/AWSの8h上限へのプロアクティブな対応」という関心は、Phase 3(ライフサイクル反転)で改めて設計し直す想定(旧フィールド名・タグ名は引き継がない)。新フィールドを足すときにこれらの名前を復活させる場合は、意味が変わっている前提で設計すること。

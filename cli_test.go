@@ -20,14 +20,8 @@ func TestParseCLI(t *testing.T) {
 		if cli.IdleTimeout == nil || *cli.IdleTimeout != 2*time.Minute {
 			t.Errorf("IdleTimeout = %v, want 2m", cli.IdleTimeout)
 		}
-		if cli.DrainHeadroom == nil || *cli.DrainHeadroom != 10*time.Minute {
-			t.Errorf("DrainHeadroom = %v, want 10m", cli.DrainHeadroom)
-		}
 		if cli.AuthTokenTTL == nil || *cli.AuthTokenTTL != 15*time.Minute {
 			t.Errorf("AuthTokenTTL = %v, want 15m", cli.AuthTokenTTL)
-		}
-		if cli.Trigger == nil || *cli.Trigger != TriggerNone {
-			t.Errorf("Trigger = %v, want %q", cli.Trigger, TriggerNone)
 		}
 		if cli.ConfigCacheTTL != 5*time.Minute {
 			t.Errorf("ConfigCacheTTL = %v, want %v", cli.ConfigCacheTTL, 5*time.Minute)
