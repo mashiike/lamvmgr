@@ -17,88 +17,46 @@ import (
 	gomock "go.uber.org/mock/gomock"
 )
 
-// MockvmLedger is a mock of vmLedger interface.
-type MockvmLedger struct {
+// MockenvLedger is a mock of envLedger interface.
+type MockenvLedger struct {
 	ctrl     *gomock.Controller
-	recorder *MockvmLedgerMockRecorder
+	recorder *MockenvLedgerMockRecorder
 	isgomock struct{}
 }
 
-// MockvmLedgerMockRecorder is the mock recorder for MockvmLedger.
-type MockvmLedgerMockRecorder struct {
-	mock *MockvmLedger
+// MockenvLedgerMockRecorder is the mock recorder for MockenvLedger.
+type MockenvLedgerMockRecorder struct {
+	mock *MockenvLedger
 }
 
-// NewMockvmLedger creates a new mock instance.
-func NewMockvmLedger(ctrl *gomock.Controller) *MockvmLedger {
-	mock := &MockvmLedger{ctrl: ctrl}
-	mock.recorder = &MockvmLedgerMockRecorder{mock}
+// NewMockenvLedger creates a new mock instance.
+func NewMockenvLedger(ctrl *gomock.Controller) *MockenvLedger {
+	mock := &MockenvLedger{ctrl: ctrl}
+	mock.recorder = &MockenvLedgerMockRecorder{mock}
 	return mock
 }
 
 // EXPECT returns an object that allows the caller to indicate expected use.
-func (m *MockvmLedger) EXPECT() *MockvmLedgerMockRecorder {
+func (m *MockenvLedger) EXPECT() *MockenvLedgerMockRecorder {
 	return m.recorder
 }
 
-// AcquireIdle mocks base method.
-func (m *MockvmLedger) AcquireIdle(ctx context.Context, imageArn, microvmID, expectedVersion string, now time.Time) error {
+// ClaimForProvision mocks base method.
+func (m *MockenvLedger) ClaimForProvision(ctx context.Context, name, expectedVersion string, deadline int64, now time.Time) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AcquireIdle", ctx, imageArn, microvmID, expectedVersion, now)
+	ret := m.ctrl.Call(m, "ClaimForProvision", ctx, name, expectedVersion, deadline, now)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// AcquireIdle indicates an expected call of AcquireIdle.
-func (mr *MockvmLedgerMockRecorder) AcquireIdle(ctx, imageArn, microvmID, expectedVersion, now any) *gomock.Call {
+// ClaimForProvision indicates an expected call of ClaimForProvision.
+func (mr *MockenvLedgerMockRecorder) ClaimForProvision(ctx, name, expectedVersion, deadline, now any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AcquireIdle", reflect.TypeOf((*MockvmLedger)(nil).AcquireIdle), ctx, imageArn, microvmID, expectedVersion, now)
-}
-
-// AcquireSuspended mocks base method.
-func (m *MockvmLedger) AcquireSuspended(ctx context.Context, imageArn, microvmID, expectedVersion string, expiresAt int64, now time.Time) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AcquireSuspended", ctx, imageArn, microvmID, expectedVersion, expiresAt, now)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// AcquireSuspended indicates an expected call of AcquireSuspended.
-func (mr *MockvmLedgerMockRecorder) AcquireSuspended(ctx, imageArn, microvmID, expectedVersion, expiresAt, now any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AcquireSuspended", reflect.TypeOf((*MockvmLedger)(nil).AcquireSuspended), ctx, imageArn, microvmID, expectedVersion, expiresAt, now)
-}
-
-// ClaimForTermination mocks base method.
-func (m *MockvmLedger) ClaimForTermination(ctx context.Context, imageArn, microvmID, expectedState, expectedVersion string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ClaimForTermination", ctx, imageArn, microvmID, expectedState, expectedVersion)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// ClaimForTermination indicates an expected call of ClaimForTermination.
-func (mr *MockvmLedgerMockRecorder) ClaimForTermination(ctx, imageArn, microvmID, expectedState, expectedVersion any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimForTermination", reflect.TypeOf((*MockvmLedger)(nil).ClaimForTermination), ctx, imageArn, microvmID, expectedState, expectedVersion)
-}
-
-// ClaimIdleForSuspend mocks base method.
-func (m *MockvmLedger) ClaimIdleForSuspend(ctx context.Context, imageArn, microvmID, expectedVersion string, expiresAt int64) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ClaimIdleForSuspend", ctx, imageArn, microvmID, expectedVersion, expiresAt)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// ClaimIdleForSuspend indicates an expected call of ClaimIdleForSuspend.
-func (mr *MockvmLedgerMockRecorder) ClaimIdleForSuspend(ctx, imageArn, microvmID, expectedVersion, expiresAt any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimIdleForSuspend", reflect.TypeOf((*MockvmLedger)(nil).ClaimIdleForSuspend), ctx, imageArn, microvmID, expectedVersion, expiresAt)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimForProvision", reflect.TypeOf((*MockenvLedger)(nil).ClaimForProvision), ctx, name, expectedVersion, deadline, now)
 }
 
 // ClaimTick mocks base method.
-func (m *MockvmLedger) ClaimTick(ctx context.Context, ownerID string, now time.Time, ttl time.Duration) (bool, error) {
+func (m *MockenvLedger) ClaimTick(ctx context.Context, ownerID string, now time.Time, ttl time.Duration) (bool, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ClaimTick", ctx, ownerID, now, ttl)
 	ret0, _ := ret[0].(bool)
@@ -107,109 +65,108 @@ func (m *MockvmLedger) ClaimTick(ctx context.Context, ownerID string, now time.T
 }
 
 // ClaimTick indicates an expected call of ClaimTick.
-func (mr *MockvmLedgerMockRecorder) ClaimTick(ctx, ownerID, now, ttl any) *gomock.Call {
+func (mr *MockenvLedgerMockRecorder) ClaimTick(ctx, ownerID, now, ttl any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimTick", reflect.TypeOf((*MockvmLedger)(nil).ClaimTick), ctx, ownerID, now, ttl)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimTick", reflect.TypeOf((*MockenvLedger)(nil).ClaimTick), ctx, ownerID, now, ttl)
 }
 
-// Delete mocks base method.
-func (m *MockvmLedger) Delete(ctx context.Context, imageArn, microvmID string) error {
+// CreateBinding mocks base method.
+func (m *MockenvLedger) CreateBinding(ctx context.Context, name string, spec launchSpec, onVMLoss string, now time.Time) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Delete", ctx, imageArn, microvmID)
+	ret := m.ctrl.Call(m, "CreateBinding", ctx, name, spec, onVMLoss, now)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// Delete indicates an expected call of Delete.
-func (mr *MockvmLedgerMockRecorder) Delete(ctx, imageArn, microvmID any) *gomock.Call {
+// CreateBinding indicates an expected call of CreateBinding.
+func (mr *MockenvLedgerMockRecorder) CreateBinding(ctx, name, spec, onVMLoss, now any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Delete", reflect.TypeOf((*MockvmLedger)(nil).Delete), ctx, imageArn, microvmID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateBinding", reflect.TypeOf((*MockenvLedger)(nil).CreateBinding), ctx, name, spec, onVMLoss, now)
 }
 
 // Get mocks base method.
-func (m *MockvmLedger) Get(ctx context.Context, imageArn, microvmID string) (vmRecord, bool, error) {
+func (m *MockenvLedger) Get(ctx context.Context, name string) (envRecord, bool, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Get", ctx, imageArn, microvmID)
-	ret0, _ := ret[0].(vmRecord)
+	ret := m.ctrl.Call(m, "Get", ctx, name)
+	ret0, _ := ret[0].(envRecord)
 	ret1, _ := ret[1].(bool)
 	ret2, _ := ret[2].(error)
 	return ret0, ret1, ret2
 }
 
 // Get indicates an expected call of Get.
-func (mr *MockvmLedgerMockRecorder) Get(ctx, imageArn, microvmID any) *gomock.Call {
+func (mr *MockenvLedgerMockRecorder) Get(ctx, name any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Get", reflect.TypeOf((*MockvmLedger)(nil).Get), ctx, imageArn, microvmID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Get", reflect.TypeOf((*MockenvLedger)(nil).Get), ctx, name)
 }
 
-// List mocks base method.
-func (m *MockvmLedger) List(ctx context.Context, imageArn string) ([]vmRecord, error) {
+// MarkLost mocks base method.
+func (m *MockenvLedger) MarkLost(ctx context.Context, name, deadMicrovmID string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "List", ctx, imageArn)
-	ret0, _ := ret[0].([]vmRecord)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// List indicates an expected call of List.
-func (mr *MockvmLedgerMockRecorder) List(ctx, imageArn any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "List", reflect.TypeOf((*MockvmLedger)(nil).List), ctx, imageArn)
-}
-
-// Register mocks base method.
-func (m *MockvmLedger) Register(ctx context.Context, imageArn, microvmID string, now time.Time) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Register", ctx, imageArn, microvmID, now)
+	ret := m.ctrl.Call(m, "MarkLost", ctx, name, deadMicrovmID)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// Register indicates an expected call of Register.
-func (mr *MockvmLedgerMockRecorder) Register(ctx, imageArn, microvmID, now any) *gomock.Call {
+// MarkLost indicates an expected call of MarkLost.
+func (mr *MockenvLedgerMockRecorder) MarkLost(ctx, name, deadMicrovmID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Register", reflect.TypeOf((*MockvmLedger)(nil).Register), ctx, imageArn, microvmID, now)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkLost", reflect.TypeOf((*MockenvLedger)(nil).MarkLost), ctx, name, deadMicrovmID)
+}
+
+// ResumeBinding mocks base method.
+func (m *MockenvLedger) ResumeBinding(ctx context.Context, name, expectedVersion string, deadline int64, now time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ResumeBinding", ctx, name, expectedVersion, deadline, now)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ResumeBinding indicates an expected call of ResumeBinding.
+func (mr *MockenvLedgerMockRecorder) ResumeBinding(ctx, name, expectedVersion, deadline, now any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResumeBinding", reflect.TypeOf((*MockenvLedger)(nil).ResumeBinding), ctx, name, expectedVersion, deadline, now)
 }
 
 // ScanAll mocks base method.
-func (m *MockvmLedger) ScanAll(ctx context.Context) ([]vmRecord, error) {
+func (m *MockenvLedger) ScanAll(ctx context.Context) ([]envRecord, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ScanAll", ctx)
-	ret0, _ := ret[0].([]vmRecord)
+	ret0, _ := ret[0].([]envRecord)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // ScanAll indicates an expected call of ScanAll.
-func (mr *MockvmLedgerMockRecorder) ScanAll(ctx any) *gomock.Call {
+func (mr *MockenvLedgerMockRecorder) ScanAll(ctx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ScanAll", reflect.TypeOf((*MockvmLedger)(nil).ScanAll), ctx)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ScanAll", reflect.TypeOf((*MockenvLedger)(nil).ScanAll), ctx)
 }
 
 // SetState mocks base method.
-func (m *MockvmLedger) SetState(ctx context.Context, imageArn, microvmID, state, endpoint string, now time.Time) error {
+func (m *MockenvLedger) SetState(ctx context.Context, name, state, microvmID, endpoint string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SetState", ctx, imageArn, microvmID, state, endpoint, now)
+	ret := m.ctrl.Call(m, "SetState", ctx, name, state, microvmID, endpoint)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // SetState indicates an expected call of SetState.
-func (mr *MockvmLedgerMockRecorder) SetState(ctx, imageArn, microvmID, state, endpoint, now any) *gomock.Call {
+func (mr *MockenvLedgerMockRecorder) SetState(ctx, name, state, microvmID, endpoint any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetState", reflect.TypeOf((*MockvmLedger)(nil).SetState), ctx, imageArn, microvmID, state, endpoint, now)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetState", reflect.TypeOf((*MockenvLedger)(nil).SetState), ctx, name, state, microvmID, endpoint)
 }
 
 // TransitionState mocks base method.
-func (m *MockvmLedger) TransitionState(ctx context.Context, imageArn, microvmID, fromState, toState, expectedVersion string, now time.Time) error {
+func (m *MockenvLedger) TransitionState(ctx context.Context, name, fromState, toState, expectedVersion string, now time.Time) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "TransitionState", ctx, imageArn, microvmID, fromState, toState, expectedVersion, now)
+	ret := m.ctrl.Call(m, "TransitionState", ctx, name, fromState, toState, expectedVersion, now)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // TransitionState indicates an expected call of TransitionState.
-func (mr *MockvmLedgerMockRecorder) TransitionState(ctx, imageArn, microvmID, fromState, toState, expectedVersion, now any) *gomock.Call {
+func (mr *MockenvLedgerMockRecorder) TransitionState(ctx, name, fromState, toState, expectedVersion, now any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TransitionState", reflect.TypeOf((*MockvmLedger)(nil).TransitionState), ctx, imageArn, microvmID, fromState, toState, expectedVersion, now)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TransitionState", reflect.TypeOf((*MockenvLedger)(nil).TransitionState), ctx, name, fromState, toState, expectedVersion, now)
 }
