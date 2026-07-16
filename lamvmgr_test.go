@@ -824,6 +824,29 @@ func TestApp_driveClaimForProvision(t *testing.T) {
 		}
 	})
 
+	t.Run("RunMicrovm failure after a stale-takeover marks the env lost with the previous claimant's leftover microvm id, not empty", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().RunMicrovm(gomock.Any(), gomock.Any()).Return(nil, errors.New("boom"))
+
+		// ClaimForProvision never writes MicrovmID, so a stale-takeover of a
+		// previous claimant's own SetState(provisioning, "vm-stale", "")
+		// leaves it in the ledger untouched by the claim itself.
+		staleRec := rec
+		staleRec.MicrovmID = "vm-stale"
+
+		ledger := NewMockenvLedger(ctrl)
+		ledger.EXPECT().ClaimForProvision(gomock.Any(), name, "v1", gomock.Any(), gomock.Any()).Return(nil)
+		ledger.EXPECT().MarkLost(gomock.Any(), name, "vm-stale").Return(nil)
+
+		app := newTestApp(t, client, AppOptions{Listen: ":0"})
+		app.ledger = ledger
+		if _, _, err := app.driveClaimForProvision(context.Background(), name, staleRec, acquireTestCfg()); !errors.Is(err, errRetryAcquire) {
+			t.Fatalf("err = %v, want errRetryAcquire", err)
+		}
+	})
+
 	t.Run("SetState(provisioning) failure terminates the just-created microvm and returns a real error, not errRetryAcquire", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)

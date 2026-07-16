@@ -131,9 +131,16 @@ func (a *App) runProbeTick(ctx context.Context, tick probeTick) (stopped bool, e
 // the binding's OnVMLoss policy). A concurrent ClaimForProvision that
 // already replaced deadMicrovmID is not an error here — errEnvRecordClaimLost
 // just means this tick lost the race to notice the loss first, and the
-// binding is already back in good hands.
+// binding is already back in good hands, with its own fresh schedule from
+// that winner's own startProbing call. In that case this must not call
+// prober.Stop: the schedule is keyed by name, not by deadMicrovmID, so
+// stopping it here would tear down the winner's live schedule instead of
+// leaving nothing behind.
 func (a *App) markLostAndStopProbing(ctx context.Context, name, deadMicrovmID string) error {
-	if err := a.ledger.MarkLost(ctx, name, deadMicrovmID); err != nil && !errors.Is(err, errEnvRecordClaimLost) {
+	if err := a.ledger.MarkLost(ctx, name, deadMicrovmID); err != nil {
+		if errors.Is(err, errEnvRecordClaimLost) {
+			return nil
+		}
 		slog.WarnContext(ctx, "mark env lost failed, relying on next tick to retry", "name", name, "error", err)
 	}
 	return a.prober.Stop(ctx, name)

@@ -712,7 +712,11 @@ func (a *App) driveClaimForProvision(ctx context.Context, name string, rec envRe
 	})
 	if err != nil {
 		slog.WarnContext(ctx, "run microvm failed, marking env lost", "name", name, "error", err)
-		a.markLostBestEffort(ctx, name, "")
+		// rec.MicrovmID, not "": ClaimForProvision never writes MicrovmID, so
+		// the ledger's current value is still whatever rec had — non-empty
+		// when this claim was a stale-takeover of another caller's own
+		// provision attempt that had already reached SetState(provisioning).
+		a.markLostBestEffort(ctx, name, rec.MicrovmID)
 		return "", "", errRetryAcquire
 	}
 	microvmID = aws.ToString(out.MicrovmId)

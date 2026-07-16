@@ -116,7 +116,7 @@ func TestApp_RunProbeTick(t *testing.T) {
 		}
 	})
 
-	t.Run("a concurrent claim already reconciling the same loss is not an error", func(t *testing.T) {
+	t.Run("a concurrent claim already reconciling the same loss is not an error, and does not stop the winner's own schedule", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		client := NewMockLambdaMicrovmClient(ctrl)
@@ -127,8 +127,11 @@ func TestApp_RunProbeTick(t *testing.T) {
 		ledger := NewMockenvLedger(ctrl)
 		ledger.EXPECT().Get(gomock.Any(), "preview-42").Return(envRecord{State: envStateRunning, MicrovmID: "vm-1", Version: "v1"}, true, nil)
 		ledger.EXPECT().MarkLost(gomock.Any(), "preview-42", "vm-1").Return(errEnvRecordClaimLost)
+		// The schedule is keyed by name, not by the dead MicrovmID: since a
+		// concurrent claimant already won and reprovisioned, calling Stop
+		// here would tear down that winner's own live schedule instead of
+		// leaving nothing behind. prober.Stop must not be called.
 		prober := NewMockprobeScheduler(ctrl)
-		prober.EXPECT().Stop(gomock.Any(), "preview-42").Return(nil)
 
 		app := newTestApp(t, client, AppOptions{})
 		app.ledger = ledger
