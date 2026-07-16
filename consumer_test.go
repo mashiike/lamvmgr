@@ -146,6 +146,37 @@ func TestApp_RunProbeTick(t *testing.T) {
 		}
 	})
 
+	t.Run("a transient MarkLost error is tolerated, and does not stop probing an unresolved record", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().GetMicrovm(gomock.Any(), gomock.Any()).Return(&lambdamicrovms.GetMicrovmOutput{
+			State: types.MicrovmStateTerminated,
+		}, nil)
+
+		ledger := NewMockenvLedger(ctrl)
+		ledger.EXPECT().Get(gomock.Any(), "preview-42").Return(envRecord{State: envStateRunning, MicrovmID: "vm-1", Version: "v1"}, true, nil)
+		ledger.EXPECT().MarkLost(gomock.Any(), "preview-42", "vm-1").Return(errors.New("boom"))
+		// MarkLost's failure means the record's state is unknown/unchanged --
+		// it might still be envStateRunning, still pointing at vm-1. Calling
+		// Stop here would orphan it: nothing else ever starts a new
+		// schedule for a binding that stays RUNNING. prober.Stop must not
+		// be called.
+		prober := NewMockprobeScheduler(ctrl)
+
+		app := newTestApp(t, client, AppOptions{})
+		app.ledger = ledger
+		app.prober = prober
+
+		stopped, err := app.runProbeTick(context.Background(), probeTick{Name: "preview-42"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !stopped {
+			t.Error("stopped = false, want true")
+		}
+	})
+
 	t.Run("running + microvm observed SUSPENDED: reconciles the ledger to suspended and stops probing", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
@@ -197,7 +228,7 @@ func TestApp_RunProbeTick(t *testing.T) {
 		}
 	})
 
-	t.Run("suspended + microvm observed SUSPENDED: already consistent, left alone", func(t *testing.T) {
+	t.Run("suspended + microvm observed SUSPENDED: already consistent, still retries stopping the schedule", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		client := NewMockLambdaMicrovmClient(ctrl)
@@ -207,16 +238,23 @@ func TestApp_RunProbeTick(t *testing.T) {
 
 		ledger := NewMockenvLedger(ctrl)
 		ledger.EXPECT().Get(gomock.Any(), "preview-42").Return(envRecord{State: envStateSuspended, MicrovmID: "vm-1", Version: "v1"}, true, nil)
+		// A previous reconcileNativeSuspend's own prober.Stop call may have
+		// failed even though its TransitionState succeeded; nothing else
+		// ever retries tearing the schedule down for an already-suspended
+		// binding, so this tick must.
+		prober := NewMockprobeScheduler(ctrl)
+		prober.EXPECT().Stop(gomock.Any(), "preview-42").Return(nil)
 
 		app := newTestApp(t, client, AppOptions{})
 		app.ledger = ledger
+		app.prober = prober
 
 		stopped, err := app.runProbeTick(context.Background(), probeTick{Name: "preview-42"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if stopped {
-			t.Error("stopped = true, want false")
+		if !stopped {
+			t.Error("stopped = false, want true")
 		}
 	})
 
