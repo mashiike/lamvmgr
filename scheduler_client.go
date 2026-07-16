@@ -147,10 +147,15 @@ func rateExpression(interval time.Duration) string {
 // path-based routing notes), which is already EventBridge Scheduler's own
 // Name limit, leaving no room for any prefix at all. Hashing keeps this
 // well under the limit regardless of name's length, at the cost of the
-// schedule name no longer being human-readable in the console.
+// schedule name no longer being human-readable in the console. Truncated to
+// 40 hex characters (160 bits): short enough to leave headroom under the
+// 64-character limit alongside the "lamvmgr-probe-" prefix, long enough
+// that a collision between two different bindings' schedules (which would
+// make one silently steal or delete the other's ticks) is not a realistic
+// risk.
 func scheduleName(name string) string {
 	sum := sha256.Sum256([]byte(name))
-	return "lamvmgr-probe-" + hex.EncodeToString(sum[:])[:16]
+	return "lamvmgr-probe-" + hex.EncodeToString(sum[:])[:40]
 }
 
 // Start implements probeScheduler. It requires ctx to carry a Lambda
