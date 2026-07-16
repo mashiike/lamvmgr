@@ -673,6 +673,31 @@ func TestApp_driveResume(t *testing.T) {
 		}
 	})
 
+	t.Run("ResumeMicrovm failure still marks the env lost when the caller's own ctx is already canceled", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		client := NewMockLambdaMicrovmClient(ctrl)
+		client.EXPECT().ResumeMicrovm(gomock.Any(), &lambdamicrovms.ResumeMicrovmInput{MicrovmIdentifier: aws.String("vm-1")}).Return(nil, errors.New("boom"))
+
+		ledger := NewMockenvLedger(ctrl)
+		ledger.EXPECT().ResumeBinding(gomock.Any(), name, "v1", gomock.Any(), gomock.Any()).Return(nil)
+		ledger.EXPECT().MarkLost(gomock.Any(), name, "vm-1").DoAndReturn(func(ctx context.Context, _, _ string) error {
+			if ctx.Err() != nil {
+				t.Errorf("MarkLost's ctx.Err() = %v, want nil: markLostBestEffort must use a context.WithoutCancel of the caller's ctx", ctx.Err())
+			}
+			return nil
+		})
+
+		app := newTestApp(t, client, AppOptions{Listen: ":0"})
+		app.ledger = ledger
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, _, err := app.driveResume(ctx, name, rec); !errors.Is(err, errRetryAcquire) {
+			t.Fatalf("err = %v, want errRetryAcquire", err)
+		}
+	})
+
 	t.Run("waitForRunning failure terminates the microvm, tolerates a lost MarkLost claim, and returns errRetryAcquire", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)

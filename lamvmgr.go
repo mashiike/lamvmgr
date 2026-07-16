@@ -635,8 +635,14 @@ func (a *App) acquireMicrovm(ctx context.Context, name string, cfg *LifecycleCon
 // markLostBestEffort transitions name's envRecord to envStateLost via
 // envLedger.MarkLost, logging (rather than returning) any failure other
 // than errEnvRecordClaimLost — a concurrent caller already reconciling the
-// same loss first is expected, not an error.
+// same loss first is expected, not an error. Always runs against a
+// context.WithoutCancel of ctx, the same way terminateMicrovm's callers
+// treat it: this cleanup must still happen even if the acquireMicrovm
+// request that triggered it has itself already given up, since skipping it
+// would leave the binding stuck in envStateProvisioning/envStateResuming
+// until TransitionDeadline elapses.
 func (a *App) markLostBestEffort(ctx context.Context, name, deadMicrovmID string) {
+	ctx = context.WithoutCancel(ctx)
 	if err := a.ledger.MarkLost(ctx, name, deadMicrovmID); err != nil && !errors.Is(err, errEnvRecordClaimLost) {
 		slog.WarnContext(ctx, "mark env lost failed, relying on next tick to retry", "name", name, "error", err)
 	}

@@ -20,7 +20,7 @@ type LifecycleConfig struct {
 	// idle-timeout evaluation of its own (see runProbeTick's doc comment); a
 	// later phase is responsible for that. NewApp guarantees this is never
 	// nil, the same as AuthTokenTTL.
-	IdleTimeout *time.Duration `lamvmgrtag:"idle-timeout" name:"idle-timeout" default:"2m" help:"Idle duration before a MicroVM is retired (terminated, or suspended first if suspend-max is also set); 0 retires it the moment it would go idle." env:"IDLE_TIMEOUT"`
+	IdleTimeout *time.Duration `lamvmgrtag:"idle-timeout" name:"idle-timeout" default:"2m" help:"Idle duration before AWS's own native idle policy suspends the MicroVM (lamvmgr does not itself evaluate idleness in Phase 1). 0 makes it eligible for suspension the moment it goes idle; see suspend-max for how long it then stays Suspended before AWS reclaims it." env:"IDLE_TIMEOUT"`
 
 	// AuthTokenTTL is how long a CreateMicrovmAuthToken-issued token stays
 	// valid. AWS requires this and caps it at 60 minutes.
@@ -32,10 +32,14 @@ type LifecycleConfig struct {
 
 	// SuspendMax is the maximum duration a resumed MicroVM may stay
 	// Suspended before buildIdlePolicy's native SuspendedDurationSeconds
-	// safety valve reclaims it. 0 (the default) disables the suspend stage
-	// entirely — see buildIdlePolicy's own doc comment. NewApp guarantees
-	// this is never nil, the same as AuthTokenTTL/IdleTimeout.
-	SuspendMax *time.Duration `lamvmgrtag:"suspend-max" name:"suspend-max" default:"0" help:"Maximum duration an idle MicroVM may stay Suspended before AWS's own native idle policy reclaims it; 0 (default) disables the suspend stage entirely (idle MicroVMs are terminated instead)." env:"SUSPEND_MAX"`
+	// safety valve reclaims it. AWS's own IdlePolicy API enforces its own
+	// minimum for this field regardless of SuspendMax (see
+	// nativeSuspendedDurationSeconds) — 0 (the default) does not skip the
+	// Suspended state, it just leaves that platform minimum as the only
+	// wait before reclaim, rather than the caller-chosen SuspendMax — see
+	// buildIdlePolicy's own doc comment. NewApp guarantees this is never
+	// nil, the same as AuthTokenTTL/IdleTimeout.
+	SuspendMax *time.Duration `lamvmgrtag:"suspend-max" name:"suspend-max" default:"0" help:"Maximum duration an idle MicroVM may stay Suspended before AWS's own native idle policy reclaims it. AWS enforces its own minimum regardless of this setting, so 0 (default) does not skip the Suspended state — it just leaves that platform minimum as the only wait before reclaim." env:"SUSPEND_MAX"`
 }
 
 // lifecycleConfigTagField is one LifecycleConfig field's lamvmgrtag metadata:
