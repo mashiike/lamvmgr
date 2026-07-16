@@ -20,16 +20,17 @@ func TestReconcileScheduler_multiProcess_dedup(t *testing.T) {
 	if err := ensureTable(context.Background(), db, tableName); err != nil {
 		t.Fatalf("ensure table: %v", err)
 	}
-	ledgerA := newDynamoVMLedger(db.Table(tableName))
-	ledgerB := newDynamoVMLedger(db.Table(tableName))
+	ledgerA := newDynamoEnvLedger(db.Table(tableName))
+	ledgerB := newDynamoEnvLedger(db.Table(tableName))
 
 	const imageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image:api"
 	ctx := context.Background()
 	now := time.Now().UTC()
-	microvmIDs := []string{"vm-1", "vm-2", "vm-3"}
-	for _, id := range microvmIDs {
-		if err := ledgerA.Register(ctx, imageArn, id, now); err != nil {
-			t.Fatalf("register %s: %v", id, err)
+	spec := launchSpec{ImageArn: imageArn}
+	names := []string{"vm-1", "vm-2", "vm-3"}
+	for _, name := range names {
+		if err := ledgerA.CreateBinding(ctx, name, spec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding %s: %v", name, err)
 		}
 	}
 
@@ -39,15 +40,13 @@ func TestReconcileScheduler_multiProcess_dedup(t *testing.T) {
 	run := func(_ context.Context, tick probeTick) (bool, error) {
 		runCount.Add(1)
 		mu.Lock()
-		seen[tick.MicrovmID]++
+		seen[tick.Name]++
 		mu.Unlock()
 		return false, nil
 	}
 
-	schedA := newReconcileScheduler(ctx, ledgerA, time.Hour, run)
-	defer schedA.StopAll()
-	schedB := newReconcileScheduler(ctx, ledgerB, time.Hour, run)
-	defer schedB.StopAll()
+	schedA := &reconcileScheduler{ledger: ledgerA, interval: time.Hour, run: run, ownerID: "owner-a"}
+	schedB := &reconcileScheduler{ledger: ledgerB, interval: time.Hour, run: run, ownerID: "owner-b"}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -55,14 +54,14 @@ func TestReconcileScheduler_multiProcess_dedup(t *testing.T) {
 	go func() { defer wg.Done(); schedB.round(ctx) }()
 	wg.Wait()
 
-	if got := runCount.Load(); got != int64(len(microvmIDs)) {
-		t.Errorf("total run calls across both schedulers = %d, want %d (the lease must let exactly one of them reconcile this round)", got, len(microvmIDs))
+	if got := runCount.Load(); got != int64(len(names)) {
+		t.Errorf("total run calls across both schedulers = %d, want %d (the lease must let exactly one of them reconcile this round)", got, len(names))
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	for _, id := range microvmIDs {
-		if seen[id] != 1 {
-			t.Errorf("record %s was ticked %d times, want 1", id, seen[id])
+	for _, name := range names {
+		if seen[name] != 1 {
+			t.Errorf("record %s was ticked %d times, want 1", name, seen[name])
 		}
 	}
 }

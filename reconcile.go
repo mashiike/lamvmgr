@@ -22,34 +22,32 @@ const reconcileConcurrency = 16
 const reconcileTickLeaseMargin = 30 * time.Second
 
 // reconcileScheduler implements probeScheduler for non-Lambda runs (local
-// dev today, ECS Fargate + ALB later) by replacing per-VM tick
+// dev today, ECS Fargate + ALB later) by replacing per-binding tick
 // ownership with a single anti-entropy loop: every interval, it attempts
-// vmLedger.ClaimTick's TICK#ALL lease, and only the round's winner calls
-// vmLedger.ScanAll and runs `run` (App.runProbeTick) against every record —
+// envLedger.ClaimTick's TICK#ALL lease, and only the round's winner calls
+// envLedger.ScanAll and runs `run` (App.runProbeTick) against every record —
 // Kubernetes-controller-style reconciliation against the ledger as ground
 // truth, rather than a goroutine owned by whichever process happened to
-// launch a given MicroVM. That per-VM-goroutine model (localProbeScheduler,
-// which this replaces) is what let a tick go orphaned when its owning task
-// died mid-deployment, leaving a stale ledger record for MicroVM Selection
-// Tier 1 placement to claim and fail against.
+// launch a given binding's MicroVM. That per-VM-goroutine model
+// (localProbeScheduler, which this replaces) is what let a tick go orphaned
+// when its owning task died mid-deployment, leaving a stale ledger record
+// unreconciled.
 //
 // Duplicate ticks across processes racing for the same round are expected
 // and harmless: run's own claim-before-act invariants (TransitionState,
-// ClaimForTermination, ClaimIdleForSuspend) absorb them at the cost of
-// extra probe/DynamoDB calls, never correctness. The TICK#ALL lease exists
-// purely to avoid paying that cost every round.
+// MarkLost) absorb them at the cost of extra AWS/DynamoDB calls, never
+// correctness. The TICK#ALL lease exists purely to avoid paying that cost
+// every round.
 //
 // Start and Stop are no-ops: unlike eventBridgeProbeScheduler, this type
-// never tracks per-VM state — a freshly Registered vmRecord is already
-// reconcile-visible on the very next round via ScanAll, and a record that
-// stops existing or transitions away simply stops appearing in it. MicroVM
-// Selection Tier 1 reuse needs no special case either, for the same
-// reason: every ledger record is swept every round regardless of who placed it or when. Only
-// StopAll does anything: it cancels the loop goroutine
+// never tracks per-binding state — a freshly CreateBinding-d envRecord is
+// already reconcile-visible on the very next round via ScanAll, and a
+// record that stops existing or transitions away simply stops appearing in
+// it. Only StopAll does anything: it cancels the loop goroutine
 // newReconcileScheduler started and blocks until it, and any round in
 // flight, has finished.
 type reconcileScheduler struct {
-	ledger   vmLedger
+	ledger   envLedger
 	interval time.Duration
 	run      func(context.Context, probeTick) (bool, error)
 	ownerID  string
@@ -59,11 +57,11 @@ type reconcileScheduler struct {
 
 // newReconcileScheduler starts the reconcile loop goroutine immediately —
 // unlike localProbeScheduler, ticking here is not tied to any particular
-// MicroVM's lifecycle, so there is exactly one loop for the process's whole
+// binding's lifecycle, so there is exactly one loop for the process's whole
 // run. ownerID is generated fresh per process and must stay stable for the
 // process's lifetime: ClaimTick's same-owner renewal branch relies on it to
 // tell a live leader's next round apart from a rival's claim attempt.
-func newReconcileScheduler(rootCtx context.Context, ledger vmLedger, interval time.Duration, run func(context.Context, probeTick) (bool, error)) *reconcileScheduler {
+func newReconcileScheduler(rootCtx context.Context, ledger envLedger, interval time.Duration, run func(context.Context, probeTick) (bool, error)) *reconcileScheduler {
 	ctx, cancel := context.WithCancel(rootCtx)
 	s := &reconcileScheduler{
 		ledger:   ledger,
@@ -77,7 +75,13 @@ func newReconcileScheduler(rootCtx context.Context, ledger vmLedger, interval ti
 	return s
 }
 
-// loop calls round every s.interval until ctx is done. Each round is bounded
+// loop runs one round immediately, then every s.interval thereafter, until
+// ctx is done. The immediate round matters because this loop's reconcile
+// pass is what notices an on-vm-loss or a native suspend for any binding
+// this process inherited at startup (see runProbeTick) — without it, a
+// freshly started process would leave up to one full interval (the default
+// is 1 minute) during which a proxied request against such a binding still
+// gets dispatched to a MicroVM that's already gone. Each round is bounded
 // by a child context with an s.interval deadline, so a round that can't
 // finish within one tick interval doesn't delay the next one indefinitely.
 func (s *reconcileScheduler) loop(ctx context.Context) {
@@ -85,14 +89,19 @@ func (s *reconcileScheduler) loop(ctx context.Context) {
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
 
+	runRound := func() {
+		roundCtx, cancel := context.WithTimeout(ctx, s.interval)
+		s.round(roundCtx)
+		cancel()
+	}
+	runRound()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			roundCtx, cancel := context.WithTimeout(ctx, s.interval)
-			s.round(roundCtx)
-			cancel()
+			runRound()
 		}
 	}
 }
@@ -115,7 +124,7 @@ func (s *reconcileScheduler) round(ctx context.Context) {
 
 	recs, err := s.ledger.ScanAll(ctx)
 	if err != nil {
-		slog.ErrorContext(ctx, "reconcile: scan all vm records failed", "error", err)
+		slog.ErrorContext(ctx, "reconcile: scan all env records failed", "error", err)
 		return
 	}
 	slog.InfoContext(ctx, "reconcile: won tick lease, reconciling scanned records", "record_count", len(recs))
@@ -123,15 +132,10 @@ func (s *reconcileScheduler) round(ctx context.Context) {
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(reconcileConcurrency)
 	for _, rec := range recs {
-		imageName, err := imageNameFromArn(rec.imageArn())
-		if err != nil {
-			slog.WarnContext(ctx, "reconcile: cannot derive image name from arn, skipping", "pk", rec.PK, "error", err)
-			continue
-		}
-		tick := probeTick{ImageName: imageName, MicrovmID: rec.microvmID()}
+		tick := probeTick{Name: rec.name()}
 		g.Go(func() error {
 			if _, err := s.run(gCtx, tick); err != nil {
-				slog.ErrorContext(gCtx, "reconcile: probe tick failed", "microvm_id", tick.MicrovmID, "error", err)
+				slog.ErrorContext(gCtx, "reconcile: probe tick failed", "name", tick.Name, "error", err)
 			}
 			return nil
 		})
@@ -141,7 +145,7 @@ func (s *reconcileScheduler) round(ctx context.Context) {
 
 // Start implements probeScheduler. A no-op: see reconcileScheduler's own
 // doc comment.
-func (s *reconcileScheduler) Start(context.Context, string, string) error { return nil }
+func (s *reconcileScheduler) Start(context.Context, string) error { return nil }
 
 // Stop implements probeScheduler. A no-op: see reconcileScheduler's own
 // doc comment.

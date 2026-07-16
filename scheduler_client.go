@@ -4,6 +4,8 @@ package lamvmgr
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -138,34 +140,56 @@ func rateExpression(interval time.Duration) string {
 	return fmt.Sprintf("rate(%d %s)", minutes, unit)
 }
 
-// scheduleName returns the EventBridge Schedule name used for microvmID.
-func scheduleName(microvmID string) string { return "lamvmgr-probe-" + microvmID }
+// scheduleName returns the EventBridge Schedule name used for name's
+// binding: a fixed-length hash of name, not name itself concatenated onto a
+// prefix. A binding's name can be up to 64 characters (the same limit
+// CreateMicrovmImage's own name enforces — see docs/ja/design.md's
+// path-based routing notes), which is already EventBridge Scheduler's own
+// Name limit, leaving no room for any prefix at all. Hashing keeps this
+// well under the limit regardless of name's length, at the cost of the
+// schedule name no longer being human-readable in the console. Truncated to
+// 40 hex characters (160 bits): short enough to leave headroom under the
+// 64-character limit alongside the "lamvmgr-probe-" prefix, long enough
+// that a collision between two different bindings' schedules (which would
+// make one silently steal or delete the other's ticks) is not a realistic
+// risk.
+func scheduleName(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return "lamvmgr-probe-" + hex.EncodeToString(sum[:])[:40]
+}
 
 // Start implements probeScheduler. It requires ctx to carry a Lambda
 // invocation context (see lambdacontext.FromContext) since the schedule's
-// target is the currently-invoked Lambda function itself.
-func (s *eventBridgeProbeScheduler) Start(ctx context.Context, imageName, microvmID string) error {
+// target is the currently-invoked Lambda function itself. The schedule is
+// keyed by name (the binding), not by any particular MicroVM ID: a binding
+// that loses and reprovisions its MicroVM (see envLedger.MarkLost /
+// ClaimForProvision) keeps the same schedule throughout, rather than
+// leaving an orphaned schedule for the dead MicroVM ID behind — Start's own
+// GetSchedule/create-if-missing check already makes a second Start for an
+// already-scheduled name a no-op, exactly as intended across that
+// transition.
+func (s *eventBridgeProbeScheduler) Start(ctx context.Context, name string) error {
 	lc, ok := lambdacontext.FromContext(ctx)
 	if !ok {
 		return errors.New("eventbridge probe scheduler: start requires a lambda invocation context")
 	}
 
-	payload, err := json.Marshal(probeTick{ImageName: imageName, MicrovmID: microvmID})
+	payload, err := json.Marshal(probeTick{Name: name})
 	if err != nil {
-		return fmt.Errorf("marshal probe tick for %s: %w", microvmID, err)
+		return fmt.Errorf("marshal probe tick for %s: %w", name, err)
 	}
-	name := scheduleName(microvmID)
+	scheduleID := scheduleName(name)
 
 	_, err = s.client.GetSchedule(ctx, &scheduler.GetScheduleInput{
-		Name:      aws.String(name),
+		Name:      aws.String(scheduleID),
 		GroupName: aws.String(s.groupName),
 	})
 	if err != nil {
 		var notFound *types.ResourceNotFoundException
 		if !errors.As(err, &notFound) {
-			return fmt.Errorf("get schedule %s: %w", name, err)
+			return fmt.Errorf("get schedule %s: %w", scheduleID, err)
 		}
-		return s.createSchedule(ctx, name, lc.InvokedFunctionArn, string(payload))
+		return s.createSchedule(ctx, scheduleID, lc.InvokedFunctionArn, string(payload))
 	}
 
 	return nil
@@ -200,13 +224,13 @@ func (s *eventBridgeProbeScheduler) createSchedule(ctx context.Context, name, fu
 	return nil
 }
 
-// Stop implements probeScheduler by deleting microvmID's schedule
+// Stop implements probeScheduler by deleting name's schedule
 // unconditionally, tolerating it already being gone. It deletes rather than
 // disables: a disabled schedule never fires again, losing the tick that
-// detects a native terminate. A later MicroVM Selection Tier 2 resume
-// recreates a fresh schedule via resumeMicrovm's startProbingIfConfigured.
-func (s *eventBridgeProbeScheduler) Stop(ctx context.Context, microvmID string) error {
-	return s.deleteSchedule(ctx, scheduleName(microvmID))
+// detects a native terminate. A binding later reprovisioned or resumed
+// recreates a fresh schedule via startProbing.
+func (s *eventBridgeProbeScheduler) Stop(ctx context.Context, name string) error {
+	return s.deleteSchedule(ctx, scheduleName(name))
 }
 
 // deleteSchedule deletes name, tolerating it already being gone.

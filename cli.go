@@ -44,16 +44,15 @@ type CLI struct {
 
 // Run runs the App configured by cli's flags until ctx is canceled.
 //
-// SchedulerRoleArn is intentionally not validated here even though
-// probe-driven idle detection needs it: whether any image will ever have
-// Probe configured is per-image AWS tag data, unknowable at startup, so
+// SchedulerRoleArn is intentionally not validated here even though every
+// binding that reaches RUNNING needs a probe schedule (see startProbing):
 // it's left to fail lazily at the point it's actually used (CreateSchedule
-// rejects an empty role ARN with a clear error) — see AppOptions'  doc
+// rejects an empty role ARN with a clear error) — see AppOptions' own doc
 // comment.
 //
 // DynamoDBTable is required: Run fails if it doesn't exist and can't be
 // created (see AutoEnsure, ensureTable, verifyTableExists) —
-// lamvmgr has no fallback path for probe-driven idle detection without it.
+// lamvmgr has no fallback path for the ledger without it.
 // On Lambda runtime, the SchedulerGroupName schedule group is equally
 // required (see ensureScheduleGroup, verifyScheduleGroupExists); off Lambda,
 // ridge.OnLambdaRuntime is false and reconcileScheduler never uses
@@ -86,7 +85,7 @@ func (cli *CLI) Run(ctx context.Context) error {
 			}
 		}
 	}
-	ledger := newDynamoVMLedger(db.Table(cli.DynamoDBTable))
+	ledger := newDynamoEnvLedger(db.Table(cli.DynamoDBTable))
 
 	app, err := NewApp(cli.AppOptions, client, schedulerClient, ledger)
 	if err != nil {

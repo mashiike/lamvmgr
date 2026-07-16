@@ -41,31 +41,31 @@ func (m *MockprobeScheduler) EXPECT() *MockprobeSchedulerMockRecorder {
 }
 
 // Start mocks base method.
-func (m *MockprobeScheduler) Start(ctx context.Context, imageName, microvmID string) error {
+func (m *MockprobeScheduler) Start(ctx context.Context, name string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Start", ctx, imageName, microvmID)
+	ret := m.ctrl.Call(m, "Start", ctx, name)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // Start indicates an expected call of Start.
-func (mr *MockprobeSchedulerMockRecorder) Start(ctx, imageName, microvmID any) *gomock.Call {
+func (mr *MockprobeSchedulerMockRecorder) Start(ctx, name any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MockprobeScheduler)(nil).Start), ctx, imageName, microvmID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MockprobeScheduler)(nil).Start), ctx, name)
 }
 
 // Stop mocks base method.
-func (m *MockprobeScheduler) Stop(ctx context.Context, microvmID string) error {
+func (m *MockprobeScheduler) Stop(ctx context.Context, name string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Stop", ctx, microvmID)
+	ret := m.ctrl.Call(m, "Stop", ctx, name)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // Stop indicates an expected call of Stop.
-func (mr *MockprobeSchedulerMockRecorder) Stop(ctx, microvmID any) *gomock.Call {
+func (mr *MockprobeSchedulerMockRecorder) Stop(ctx, name any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Stop", reflect.TypeOf((*MockprobeScheduler)(nil).Stop), ctx, microvmID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Stop", reflect.TypeOf((*MockprobeScheduler)(nil).Stop), ctx, name)
 }
 
 // StopAll mocks base method.

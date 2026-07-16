@@ -18,4 +18,4 @@ paths:
 
 ## `&LifecycleConfig{...}` 直書きの nil デリファレンス panic
 
-`*LifecycleConfig` を直接引数に取る関数(`acquireMicrovm` / `buildIdlePolicy` / `resolveTrigger` など)の単体テストで、`&LifecycleConfig{...}` をその場で組み立てると `NewApp` の非nil保証を経由しない。`NewApp` が nil を弾く4フィールド `AuthTokenTTL` / `IdleTimeout` / `DrainHeadroom` / `SuspendMax` を設定し忘れると、`*cfg.IdleTimeout` 等のデリファレンスで nil panic する(2026-07-08、`buildIdlePolicy` で実際に発生)。テストで直接構築するときはこの4つを必ず埋める(`durationPtr(...)` ヘルパーあり)。
+`*LifecycleConfig` を直接引数に取る関数(`acquireMicrovm` / `buildIdlePolicy` など)の単体テストで、`&LifecycleConfig{...}` をその場で組み立てると `NewApp` の非nil保証を経由しない。`NewApp` が nil を弾く3フィールド `AuthTokenTTL` / `IdleTimeout` / `SuspendMax` を設定し忘れると、`*cfg.IdleTimeout` 等のデリファレンスで nil panic する(2026-07-08、`buildIdlePolicy` で実際に発生)。テストで直接構築するときはこの3つを必ず埋める(`durationPtr(...)` ヘルパーあり)。

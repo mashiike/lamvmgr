@@ -3,6 +3,7 @@ package lamvmgr
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,37 @@ func lambdaCtx(functionArn string) context.Context {
 	return lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{InvokedFunctionArn: functionArn})
 }
 
+func TestScheduleName(t *testing.T) {
+	t.Parallel()
+
+	t.Run("is deterministic for the same name", func(t *testing.T) {
+		t.Parallel()
+		if scheduleName("preview-42") != scheduleName("preview-42") {
+			t.Error("scheduleName(\"preview-42\") returned different values across calls")
+		}
+	})
+
+	t.Run("differs across distinct names", func(t *testing.T) {
+		t.Parallel()
+		a, b := scheduleName("preview-42"), scheduleName("preview-43")
+		if a == b {
+			t.Errorf("scheduleName(%q) == scheduleName(%q) == %q, want different", "preview-42", "preview-43", a)
+		}
+	})
+
+	t.Run("has the expected prefix and fits well within EventBridge Scheduler's 64-char Name limit regardless of name length", func(t *testing.T) {
+		t.Parallel()
+		longName := "a-binding-name-that-uses-the-full-64-character-image-name-budg"
+		got := scheduleName(longName)
+		if !strings.HasPrefix(got, "lamvmgr-probe-") {
+			t.Errorf("scheduleName(%q) = %q, want prefix %q", longName, got, "lamvmgr-probe-")
+		}
+		if len(got) > 64 {
+			t.Errorf("len(scheduleName(%q)) = %d, want <= 64 (EventBridge Scheduler's Name limit)", longName, len(got))
+		}
+	})
+}
+
 func TestEventBridgeProbeScheduler_Start(t *testing.T) {
 	t.Parallel()
 
@@ -28,11 +60,11 @@ func TestEventBridgeProbeScheduler_Start(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		client := NewMockSchedulerClient(ctrl)
 		client.EXPECT().GetSchedule(gomock.Any(), &scheduler.GetScheduleInput{
-			Name:      aws.String("lamvmgr-probe-vm-1"),
+			Name:      aws.String(scheduleName("preview-42")),
 			GroupName: aws.String("lamvmgr"),
 		}).Return(nil, &types.ResourceNotFoundException{})
 		client.EXPECT().CreateSchedule(gomock.Any(), &scheduler.CreateScheduleInput{
-			Name:                  aws.String("lamvmgr-probe-vm-1"),
+			Name:                  aws.String(scheduleName("preview-42")),
 			GroupName:             aws.String("lamvmgr"),
 			ScheduleExpression:    aws.String("rate(1 minute)"),
 			FlexibleTimeWindow:    &types.FlexibleTimeWindow{Mode: types.FlexibleTimeWindowModeOff},
@@ -42,7 +74,7 @@ func TestEventBridgeProbeScheduler_Start(t *testing.T) {
 			Target: &types.Target{
 				Arn:     aws.String("arn:aws:lambda:us-east-1:123456789012:function:my-func"),
 				RoleArn: aws.String("arn:aws:iam::123456789012:role/scheduler"),
-				Input:   aws.String(`{"image_name":"api","microvm_id":"vm-1"}`),
+				Input:   aws.String(`{"name":"preview-42"}`),
 			},
 		}).Return(&scheduler.CreateScheduleOutput{}, nil)
 
@@ -50,7 +82,7 @@ func TestEventBridgeProbeScheduler_Start(t *testing.T) {
 		s.now = func() time.Time { return time.Unix(1000, 0) }
 
 		ctx := lambdaCtx("arn:aws:lambda:us-east-1:123456789012:function:my-func")
-		if err := s.Start(ctx, "api", "vm-1"); err != nil {
+		if err := s.Start(ctx, "preview-42"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -66,12 +98,12 @@ func TestEventBridgeProbeScheduler_Start(t *testing.T) {
 
 		s := newEventBridgeProbeScheduler(client, "lamvmgr", "arn:role", time.Minute, 8*time.Hour)
 		ctx := lambdaCtx("arn:aws:lambda:us-east-1:123456789012:function:my-func")
-		if err := s.Start(ctx, "api", "vm-1"); err != nil {
+		if err := s.Start(ctx, "preview-42"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
 
-	t.Run("a concurrent create for the same microvmID is tolerated", func(t *testing.T) {
+	t.Run("a concurrent create for the same binding name is tolerated", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		client := NewMockSchedulerClient(ctrl)
@@ -80,7 +112,7 @@ func TestEventBridgeProbeScheduler_Start(t *testing.T) {
 
 		s := newEventBridgeProbeScheduler(client, "lamvmgr", "arn:role", time.Minute, 8*time.Hour)
 		ctx := lambdaCtx("arn:aws:lambda:us-east-1:123456789012:function:my-func")
-		if err := s.Start(ctx, "api", "vm-1"); err != nil {
+		if err := s.Start(ctx, "preview-42"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -91,7 +123,7 @@ func TestEventBridgeProbeScheduler_Start(t *testing.T) {
 		client := NewMockSchedulerClient(ctrl) // no EXPECT: must not call the API
 
 		s := newEventBridgeProbeScheduler(client, "lamvmgr", "arn:role", time.Minute, 8*time.Hour)
-		if err := s.Start(context.Background(), "api", "vm-1"); err == nil {
+		if err := s.Start(context.Background(), "preview-42"); err == nil {
 			t.Fatal("expected error, got nil")
 		}
 	})
@@ -105,12 +137,12 @@ func TestEventBridgeProbeScheduler_Stop(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		client := NewMockSchedulerClient(ctrl)
 		client.EXPECT().DeleteSchedule(gomock.Any(), &scheduler.DeleteScheduleInput{
-			Name:      aws.String("lamvmgr-probe-vm-1"),
+			Name:      aws.String(scheduleName("preview-42")),
 			GroupName: aws.String("lamvmgr"),
 		}).Return(&scheduler.DeleteScheduleOutput{}, nil)
 
 		s := newEventBridgeProbeScheduler(client, "lamvmgr", "arn:role", time.Minute, 8*time.Hour)
-		if err := s.Stop(context.Background(), "vm-1"); err != nil {
+		if err := s.Stop(context.Background(), "preview-42"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -122,7 +154,7 @@ func TestEventBridgeProbeScheduler_Stop(t *testing.T) {
 		client.EXPECT().DeleteSchedule(gomock.Any(), gomock.Any()).Return(nil, &types.ResourceNotFoundException{})
 
 		s := newEventBridgeProbeScheduler(client, "lamvmgr", "arn:role", time.Minute, 8*time.Hour)
-		if err := s.Stop(context.Background(), "vm-1"); err != nil {
+		if err := s.Stop(context.Background(), "preview-42"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})

@@ -3,18 +3,17 @@ paths:
   - "store.go"
   - "lamvmgr.go"
   - "consumer.go"
-  - "reconcile.go"
 ---
 
 # 台帳の並行制御規約(claim-before-act)
 
-`docs/{ja,en}/design.md` はこの規約の**挙動**(何が起きるか)だけを説明する。ここには、そのコードを安全に変更するために必要な**理由**(壊すと何が起きるか)を書く。
+`docs/{ja,en}/design.md` はこの規約の**挙動**(何が起きるか)だけを説明する(2026-07-15 時点、mirage 型ピボット前の旧設計の記述のまま — docs の一括書き直しは別途予定。この規約自体の有効性には影響しない)。ここには、そのコードを安全に変更するために必要な**理由**(壊すと何が起きるか)を書く。
 
 ## claim-before-act は絶対の前提
 
-配置(MicroVM Selection Tier 1/2 の再利用・resume)も tick(退役: terminate/suspend)も、`RunMicrovm` / `ResumeMicrovm` / `SuspendMicrovm` / `TerminateMicrovm` を呼ぶ**前に**必ず台帳レコードへの条件付き書き込み(`State` と `Version` の一致)に勝つ。この順序を逆にする、あるいは「先に AWS 側を操作してから台帳を更新する」形に書き換えると、tick が畳んでいる最中の MicroVM へ配置がプロキシを開始する競合状態が起こり得る。新しい claim 系メソッドを足すときは既存の `AcquireIdle` / `AcquireSuspended` / `ClaimForTermination` / `ClaimIdleForSuspend` と同じ「条件付き書き込みに勝った側だけが実体に触れる」形を踏襲すること。
+`RunMicrovm` / `ResumeMicrovm` / `TerminateMicrovm` を呼ぶ**前に**必ず台帳レコード(`envRecord`)への条件付き書き込みに勝つ。この順序を逆にする、あるいは「先に AWS 側を操作してから台帳を更新する」形に書き換えると、2人目の呼び出し側が同じ MicroVM へ二重に操作を仕掛ける競合状態が起こり得る。新しい claim 系メソッドを足すときは既存の `ResumeBinding` / `ClaimForProvision` と同じ「条件付き書き込みに勝った側だけが実体に触れる」形を踏襲すること。
 
-唯一の例外は `finishProbeLessRequest`(lamvmgr.go)の terminate 分岐で、`Get` 自体がエラーになり version を取得できなかったときの one-shot(`*cfg.IdleTimeout <= 0`)フォールバックのみ。ここは claim-before-act を経ずに `terminateMicrovm` + 無条件 `deleteVMRecord` を best-effort で行う。安全な理由は「one-shot image には tick が無く(`lifecycleManaged` が false)、`vmStateActive` の one-shot レコードを触る並行主体が構造的に存在しない(配置は idle/suspended のみを対象)」ため。tick が無いので Get 失敗を後で拾う経路も無く、放置すると幽霊 active が MaxConcurrency を 8h TTL まで食い続ける。lifecycle-managed(`IdleTimeout > 0`)側は tick(stale-active auto-release)が backstop になるので、この例外を広げないこと。
+Purge/TTL パス(MicroVM の明示的な terminate 経路)は Phase 1 時点で未実装。実装する際も他の claim 系と同じ claim-before-act の形を外さないこと。
 
 ## `Version` を単調カウンタに変えない(ABA 問題)
 
@@ -22,27 +21,17 @@ paths:
 
 ## `SetState` とその他の claim 系でリトライ方針が非対称
 
-- `SetState`: 呼び出し側が登録・claim した直後の、競合する書き手がいないレコードにのみ使う。version 競合はリトライして遷移を成立させてよい。
-- `TransitionState` / `ClaimForTermination` / `ClaimIdleForSuspend` 等: 他の呼び出し側と競合しうる。version 不一致は「他が勝った」ことを意味するので、リトライせず即座に諦める。ここをリトライ方式に変えると、tick が配置側の claim を上書きしてしまう。
+- `SetState`: 呼び出し側が `ResumeBinding` / `ClaimForProvision` で claim した直後、その claim を勝ち取った本人だけが呼ぶ。version 競合はリトライして遷移を成立させてよい(`maxSetStateRetries` まで)。
+- `TransitionState`: 他の呼び出し側と競合しうる。version 不一致は「他が勝った」ことを意味するので、リトライせず即座に `errEnvRecordClaimLost` を返して諦める。ここをリトライ方式に変えると、tick が配置側の claim を上書きしてしまう。
 
-## `autoReleaseTimeout`(consumer.go)は Lambda の実行時間上限に依存した値
+## `Get` は強整合読み取りが必須(`.Consistent(true)` を外さない)
 
-デフォルト 20 分は「Lambda の最大実行時間 15 分を余裕を持って超える」ことを根拠に選ばれている。将来 Fargate 等 Lambda 以外のランタイムでこのタイムアウトを流用する場合、この根拠(15 分実行上限)は成立しないため値を見直すこと。
+`Get` は「version を読んで、それを `expectedVersion` として直後に条件付き書き込みに渡す」呼び出し側パターン(`acquireMicrovm`→`Get`→`ResumeBinding`/`ClaimForProvision` 等)の起点になる。結果整合性のままだと、自分自身が直前に書いた `SetState` の結果が `Get` にまだ反映されておらず、古い version を掴んで次の条件付き書き込みが「他の呼び出し側に負けた」と誤判定することがある(2026-07-13、旧設計下で CI が1回だけ flaky に失敗した実例)。`Get` の `.Consistent(true)` を維持すること。
 
-## `Get` は強整合読み取りが必須(`.Consistent(true)`を外さない)
+## stale-takeover の既知の限界(2026-07-15、mirage ピボット時点で確認・未修正)
 
-`Get` は「version を読んで、それを `expectedVersion` として直後に条件付き書き込みに渡す」呼び出し側パターン(`SetState`→`Get`→`TransitionState` 等)の起点になる。結果整合性のままだと、自分自身が直前に書いた `SetState` の結果が `Get` にまだ反映されておらず、古い version を掴んで次の条件付き書き込みが「他の呼び出し側に負けた」と誤判定することがある(2026-07-13、CI で `TestDynamoVMLedger_TransitionState` が1回だけ flaky に失敗した実例)。`List` を強整合にしている理由([設計ドキュメント](../../docs/ja/design.md)参照)と同根の要求のため、`Get` も揃えて `.Consistent(true)` を維持すること。
+`ResumeBinding`/`ClaimForProvision` は「元の claim 者の `TransitionDeadline` が過ぎていれば別の呼び出し側が re-claim してよい」という stale-takeover を許す設計。この設計には次の既知の隙がある:
 
-## `ExpiresAt` は suspend/resume で短縮・復元される(TTL 早期回収の罠)
+元の claim 者(A)の drive(`ResumeMicrovm`/`RunMicrovm` → `waitForRunning`)が自分の claim した `TransitionDeadline`(resume 30s / provision 60s)を超えて長引いた(=死んだのではなく単に遅い)場合、2人目の呼び出し側(C)が正当に stale-takeover し、別の MicroVM(Y)を新規に起動しうる。この時点で X・Y 両方が生存 RUNNING の MicroVM になる(A の `SetState(running)` は `waitForRunning` 成功後にしか呼ばれないため、台帳が死んだ MicroVM を指す状態にはならない)。しかし A の終端 `SetState(running, X, endpoint)` は「A が claim した時点の specific version」ではなく「レコードの現在の version」に対して楽観ロックするため、成功して `MicrovmID` を Y から X に上書きしてしまう可能性がある。結果、X・Y のどちらか一方が台帳から見えなくなり、AWS 側の native IdlePolicy が回収するまで漏れ続ける。
 
-Suspended レコードの `ExpiresAt` は suspend 窓まで短縮され、`AcquireSuspended`(MicroVM Selection Tier 2 resume 成功時)が `CreatedAt + 8h` へ復元する。新しい resume 経路を書くときにこの復元を忘れると、実際には resume 済みで生きている MicroVM の台帳レコードが DynamoDB TTL で早期に削除され、8 時間の本来の寿命より先に「消えた」ことになる。
-
-## `ClaimForTermination` は削除ではなく `vmStateTerminating` への遷移(2026-07-14 決定)
-
-以前は `ClaimForTermination` 自身が条件付き `Delete` で claim を兼ね、`TerminateMicrovm` 失敗時は削除済みレコードを `Restore` で復元する補償方式だった。今は逆に、`ClaimForTermination` が `vmStateTerminating` への条件付き遷移で claim し、`TerminateMicrovm` が実際に成功して初めて `Delete` する(`claimAndTerminate`)。`Restore` は削除した。理由: 削除→復元の窓の間、他の書き手(配置側の `AcquireIdle` 等)が「レコードが存在しない」を正当な状態として誤解釈しうる非対称な補償より、rec.State/Version を素直に運ぶ再遷移の方が claim-before-act の他操作(`AcquireIdle` 等)と同じ形に揃う。
-
-`vmStateTerminating` レコードは `runProbeTick` の RUNNING 分岐で、probe/probe-less の分岐に進む**前**にインターセプトして `claimAndTerminate` へ渡す(`updateIdleState` に到達させない)。この順序が重要な理由: このインターセプトが単一 tick の線形フロー内で `vmStateTerminating` の再 terminate 試行を駆動する(=リトライ役)。
-
-ただしこのインターセプトだけでは並行 tick から守れない(2026-07-14 実測で確認)。EventBridge の at-least-once / reconcile の重複 round により、tick A が `callProbe` の往復中(ネットワーク I/O で長め)に、tick B(または A 自身と重複する別の実行)が `ClaimForTermination` で同じレコードを先に `vmStateTerminating` へ遷移させ得る。この場合 tick A のインターセプトは往復前にしか走らないため素通りし、`updateIdleState` が自前の `Get` で `vmStateTerminating` レコードを読み、`rec.State` を `TransitionState` の `fromState` にそのまま渡すと、Healthy/HealthyBusy 観測が active/idle への遷移を成立させて復活させてしまう。そのため `updateIdleState` 側にも「`Get` で読んだ `rec.State` が `vmStateTerminating` なら遷移せず終了する」ガードが要る(=復活防止役)。
-
-新しい claim 系の中間状態を足すときは、`runProbeTick` の分岐前のインターセプト(リトライ駆動)と `updateIdleState` 側のガード(復活防止)の**両方**を揃えること。どちらか一方だけでは足りない — インターセプトは並行 claim のタイミングを見れず、ガードは自分から再 terminate を駆動しない。
+実測値(fresh 起動 ≈1.8s)と `TransitionDeadline` の閾値(60s/30s)の間には約33倍の余裕があるため、発現条件(claim 者が締切を超えて遅延する)は極めて起こりにくく、発現しても実害は「MicroVM 1台が余分に生き続け、native IdlePolicy が期限で回収する」に留まる(ledger が死んだ MicroVM を指す状態にはならない)。正しい修正は `SetState` が「claim 時に渡された specific version」を検証する形に変える設計変更で、呼び出しシグネチャ・mock・呼び出し元すべてに波及するため、Phase 1 では意図的に据え置き、Phase 3 で `SetState` の empty-endpoint センチネル挙動の見直しと束ねて再検討する(2026-07-15 決定)。この既知の限界を「バグとして即修正」する変更を単独 PR で入れないこと — スコープと優先度はユーザー判断。

@@ -11,114 +11,117 @@ import (
 	"github.com/guregu/dynamo/v2"
 )
 
-// newTestDynamoVMLedger returns a dynamoVMLedger backed by a freshly created,
-// uniquely-named table on dynamodb-local (see newTestTableDB), along with an
-// imageArn/microvmID pair to use with it.
-func newTestDynamoVMLedger(t *testing.T) (*dynamoVMLedger, string, string) {
+// newTestDynamoEnvLedger returns a dynamoEnvLedger backed by a freshly
+// created, uniquely-named table on dynamodb-local (see newTestTableDB),
+// along with a binding name to use with it.
+func newTestDynamoEnvLedger(t *testing.T) (*dynamoEnvLedger, string) {
 	t.Helper()
 	db, tableName := newTestTableDB(t)
 	if err := ensureTable(context.Background(), db, tableName); err != nil {
 		t.Fatalf("ensure table: %v", err)
 	}
-	return newDynamoVMLedger(db.Table(tableName)), "arn:aws:lambda:us-east-1:123456789012:microvm-image:api", "microvm-1"
+	return newDynamoEnvLedger(db.Table(tableName)), "preview-42"
 }
 
-func TestDynamoVMLedger_RegisterGetDeleteRoundTrip(t *testing.T) {
+// testLaunchSpec is a launchSpec fixture shared by tests that don't care
+// about its exact contents, only that it round-trips.
+var testLaunchSpec = launchSpec{ImageArn: "arn:aws:lambda:us-east-1:123456789012:microvm-image:api"}
+
+func TestDynamoEnvLedger_CreateBindingGetRoundTrip(t *testing.T) {
 	t.Parallel()
-	ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
+	ledger, name := newTestDynamoEnvLedger(t)
 	ctx := context.Background()
 
-	if _, ok, err := ledger.Get(ctx, imageArn, microvmID); err != nil {
-		t.Fatalf("get before register: %v", err)
+	if _, ok, err := ledger.Get(ctx, name); err != nil {
+		t.Fatalf("get before create: %v", err)
 	} else if ok {
-		t.Fatal("get before register: ok = true, want false")
+		t.Fatal("get before create: ok = true, want false")
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-		t.Fatalf("register: %v", err)
+	if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+		t.Fatalf("create binding: %v", err)
 	}
 
-	rec, ok, err := ledger.Get(ctx, imageArn, microvmID)
+	rec, ok, err := ledger.Get(ctx, name)
 	if err != nil {
-		t.Fatalf("get after register: %v", err)
+		t.Fatalf("get after create: %v", err)
 	}
 	if !ok {
-		t.Fatal("get after register: ok = false, want true")
+		t.Fatal("get after create: ok = false, want true")
 	}
-	if rec.State != vmStateProvisioning {
-		t.Errorf("State = %q, want %q", rec.State, vmStateProvisioning)
+	if rec.State != envStateProvisioning {
+		t.Errorf("State = %q, want %q", rec.State, envStateProvisioning)
+	}
+	if rec.MicrovmID != "" {
+		t.Errorf("MicrovmID = %q, want empty (unprovisioned)", rec.MicrovmID)
+	}
+	if rec.TransitionDeadline != 0 {
+		t.Errorf("TransitionDeadline = %d, want 0 (already elapsed, so the first acquireMicrovm caller can drive the initial provision)", rec.TransitionDeadline)
+	}
+	if rec.OnVMLoss != OnVMLossGone {
+		t.Errorf("OnVMLoss = %q, want %q", rec.OnVMLoss, OnVMLossGone)
+	}
+	if rec.LaunchSpec != testLaunchSpec {
+		t.Errorf("LaunchSpec = %+v, want %+v", rec.LaunchSpec, testLaunchSpec)
 	}
 	if !rec.CreatedAt.Equal(now) {
 		t.Errorf("CreatedAt = %v, want %v", rec.CreatedAt, now)
 	}
-	if want := now.Add(microvmMaxLifetimeSeconds * time.Second).Unix(); rec.ExpiresAt != want {
-		t.Errorf("ExpiresAt = %d, want %d", rec.ExpiresAt, want)
-	}
-
-	if err := ledger.Delete(ctx, imageArn, microvmID); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-
-	if _, ok, err := ledger.Get(ctx, imageArn, microvmID); err != nil {
-		t.Fatalf("get after delete: %v", err)
-	} else if ok {
-		t.Fatal("get after delete: ok = true, want false")
+	if rec.ExpiresAt != 0 {
+		t.Errorf("ExpiresAt = %d, want 0 (unset — a sticky binding must not be TTL-reaped)", rec.ExpiresAt)
 	}
 }
 
-func TestDynamoVMLedger_Delete_idempotentWhenNeverRegistered(t *testing.T) {
+func TestDynamoEnvLedger_CreateBinding_conflictsOnDuplicateName(t *testing.T) {
 	t.Parallel()
-	ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-
-	if err := ledger.Delete(context.Background(), imageArn, microvmID); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-}
-
-func TestDynamoVMLedger_Register_conflictsOnDuplicateMicrovmID(t *testing.T) {
-	t.Parallel()
-	ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
+	ledger, name := newTestDynamoEnvLedger(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-		t.Fatalf("first register: %v", err)
+	if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+		t.Fatalf("first create: %v", err)
 	}
-	if err := ledger.Register(ctx, imageArn, microvmID, now); err == nil {
-		t.Fatal("second register: expected error, got nil")
+	if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err == nil {
+		t.Fatal("second create: expected error, got nil (name uniqueness must be enforced)")
 	}
 }
 
-func TestDynamoVMLedger_SetState(t *testing.T) {
+func TestDynamoEnvLedger_SetState(t *testing.T) {
 	t.Parallel()
 
-	t.Run("transitions state and bumps the internal version", func(t *testing.T) {
+	t.Run("transitions state, records microvmID/endpoint, and bumps the version", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
+		ledger, name := newTestDynamoEnvLedger(t)
 		ctx := context.Background()
-		now := time.Now().UTC().Truncate(time.Second)
+		now := time.Now().UTC()
 
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
 		}
-		before, _, err := ledger.Get(ctx, imageArn, microvmID)
+		before, _, err := ledger.Get(ctx, name)
 		if err != nil {
 			t.Fatalf("get before set state: %v", err)
 		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "vm-1.example.com", now); err != nil {
-			t.Fatalf("set state active: %v", err)
+		if err := ledger.SetState(ctx, name, envStateProvisioning, "vm-1", ""); err != nil {
+			t.Fatalf("set state (record microvm id): %v", err)
+		}
+		if err := ledger.SetState(ctx, name, envStateRunning, "", "vm-1.example.com"); err != nil {
+			t.Fatalf("set state running: %v", err)
 		}
 
-		rec, ok, err := ledger.Get(ctx, imageArn, microvmID)
+		rec, ok, err := ledger.Get(ctx, name)
 		if err != nil {
 			t.Fatalf("get: %v", err)
 		}
 		if !ok {
 			t.Fatal("get: ok = false, want true")
 		}
-		if rec.State != vmStateActive {
-			t.Errorf("State = %q, want %q", rec.State, vmStateActive)
+		if rec.State != envStateRunning {
+			t.Errorf("State = %q, want %q", rec.State, envStateRunning)
+		}
+		if rec.MicrovmID != "vm-1" {
+			t.Errorf("MicrovmID = %q, want %q (unchanged by the empty-string call)", rec.MicrovmID, "vm-1")
 		}
 		if rec.Endpoint != "vm-1.example.com" {
 			t.Errorf("Endpoint = %q, want %q", rec.Endpoint, "vm-1.example.com")
@@ -128,167 +131,102 @@ func TestDynamoVMLedger_SetState(t *testing.T) {
 		}
 	})
 
-	t.Run("an empty endpoint leaves the stored endpoint unchanged", func(t *testing.T) {
+	t.Run("an empty microvmID/endpoint leaves the stored values unchanged", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
+		ledger, name := newTestDynamoEnvLedger(t)
 		ctx := context.Background()
 		now := time.Now().UTC()
 
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
 		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "vm-1.example.com", now); err != nil {
-			t.Fatalf("set state active: %v", err)
+		if err := ledger.SetState(ctx, name, envStateProvisioning, "vm-1", "vm-1.example.com"); err != nil {
+			t.Fatalf("set state: %v", err)
 		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
+		if err := ledger.SetState(ctx, name, envStateRunning, "", ""); err != nil {
+			t.Fatalf("set state running: %v", err)
 		}
 
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
+		rec, _, err := ledger.Get(ctx, name)
 		if err != nil {
 			t.Fatalf("get: %v", err)
+		}
+		if rec.MicrovmID != "vm-1" {
+			t.Errorf("MicrovmID = %q, want %q (unchanged)", rec.MicrovmID, "vm-1")
 		}
 		if rec.Endpoint != "vm-1.example.com" {
 			t.Errorf("Endpoint = %q, want %q (unchanged)", rec.Endpoint, "vm-1.example.com")
 		}
 	})
 
-	t.Run("transitioning into idle sets LastActivity to now", func(t *testing.T) {
+	t.Run("transitioning to running clears TransitionDeadline back to 0", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC().Truncate(time.Second)
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", now); err != nil {
-			t.Fatalf("set state active: %v", err)
-		}
-
-		idleSince := now.Add(-90 * time.Minute)
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", idleSince); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-		if !rec.LastActivity.Equal(idleSince) {
-			t.Errorf("LastActivity = %v, want %v", rec.LastActivity, idleSince)
-		}
-	})
-
-	t.Run("transitioning out of idle sets LastActivity to now", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		idleSince := time.Now().UTC().Truncate(time.Second)
-
-		if err := ledger.Register(ctx, imageArn, microvmID, idleSince); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", idleSince); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-
-		activatedAt := idleSince.Add(time.Hour)
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", activatedAt); err != nil {
-			t.Fatalf("set state active: %v", err)
-		}
-
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-		if !rec.LastActivity.Equal(activatedAt) {
-			t.Errorf("LastActivity = %v, want %v", rec.LastActivity, activatedAt)
-		}
-	})
-
-	t.Run("a repeated idle transition does not reset LastActivity", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC().Truncate(time.Second)
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", now); err != nil {
-			t.Fatalf("set state active: %v", err)
-		}
-
-		firstIdleSince := now
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", firstIdleSince); err != nil {
-			t.Fatalf("first set state idle: %v", err)
-		}
-
-		laterObservation := now.Add(time.Minute)
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", laterObservation); err != nil {
-			t.Fatalf("second set state idle: %v", err)
-		}
-
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-		if !rec.LastActivity.Equal(firstIdleSince) {
-			t.Errorf("LastActivity = %v, want %v (preserved from the first idle transition)", rec.LastActivity, firstIdleSince)
-		}
-	})
-
-	t.Run("returning to active after idle then idle again starts a fresh idle streak", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC().Truncate(time.Second)
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", now); err != nil {
-			t.Fatalf("set state active: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", now.Add(time.Hour)); err != nil {
-			t.Fatalf("set state active again: %v", err)
-		}
-
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-		if rec.State != vmStateActive {
-			t.Errorf("State = %q, want %q", rec.State, vmStateActive)
-		}
-
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now.Add(2*time.Hour)); err != nil {
-			t.Fatalf("set state idle again: %v", err)
-		}
-		rec, _, err = ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-		if !rec.LastActivity.Equal(now.Add(2 * time.Hour)) {
-			t.Errorf("LastActivity = %v, want %v (a fresh idle streak, not the earlier one)", rec.LastActivity, now.Add(2*time.Hour))
-		}
-	})
-
-	t.Run("is a no-op if the record was never registered, rather than recreating it", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
+		ledger, name := newTestDynamoEnvLedger(t)
 		ctx := context.Background()
 		now := time.Now().UTC()
 
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", now); err != nil {
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(time.Minute).Unix(), now); err != nil {
+			t.Fatalf("claim for provision: %v", err)
+		}
+
+		if err := ledger.SetState(ctx, name, envStateRunning, "vm-1", "vm-1.example.com"); err != nil {
+			t.Fatalf("set state running: %v", err)
+		}
+
+		rec, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if rec.TransitionDeadline != 0 {
+			t.Errorf("TransitionDeadline = %d, want 0 (cleared on reaching running)", rec.TransitionDeadline)
+		}
+	})
+
+	t.Run("transitioning to a non-running state preserves the pending TransitionDeadline", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, _ := ledger.Get(ctx, name)
+		deadline := now.Add(time.Minute).Unix()
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, deadline, now); err != nil {
+			t.Fatalf("claim for provision: %v", err)
+		}
+
+		if err := ledger.SetState(ctx, name, envStateProvisioning, "vm-1", ""); err != nil {
 			t.Fatalf("set state: %v", err)
 		}
 
-		if _, ok, err := ledger.Get(ctx, imageArn, microvmID); err != nil {
+		rec, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if rec.TransitionDeadline != deadline {
+			t.Errorf("TransitionDeadline = %d, want %d (unchanged; only reaching running clears it)", rec.TransitionDeadline, deadline)
+		}
+	})
+
+	t.Run("is a no-op if the record was never created, rather than recreating it", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+
+		if err := ledger.SetState(ctx, name, envStateRunning, "vm-1", "vm-1.example.com"); err != nil {
+			t.Fatalf("set state: %v", err)
+		}
+
+		if _, ok, err := ledger.Get(ctx, name); err != nil {
 			t.Fatalf("get: %v", err)
 		} else if ok {
 			t.Fatal("get: ok = true, want false (SetState must not recreate a missing record)")
@@ -297,14 +235,14 @@ func TestDynamoVMLedger_SetState(t *testing.T) {
 
 	t.Run("concurrent writers racing on the same record both eventually succeed via internal retry", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
+		ledger, name := newTestDynamoEnvLedger(t)
 		ctx := context.Background()
 		now := time.Now().UTC()
 
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
 		}
-		before, _, err := ledger.Get(ctx, imageArn, microvmID)
+		before, _, err := ledger.Get(ctx, name)
 		if err != nil {
 			t.Fatalf("get before set state: %v", err)
 		}
@@ -312,7 +250,7 @@ func TestDynamoVMLedger_SetState(t *testing.T) {
 		errs := make(chan error, 2)
 		for range 2 {
 			go func() {
-				errs <- ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", now)
+				errs <- ledger.SetState(ctx, name, envStateRunning, "vm-1", "vm-1.example.com")
 			}()
 		}
 		for range 2 {
@@ -321,7 +259,7 @@ func TestDynamoVMLedger_SetState(t *testing.T) {
 			}
 		}
 
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
+		rec, _, err := ledger.Get(ctx, name)
 		if err != nil {
 			t.Fatalf("get: %v", err)
 		}
@@ -331,134 +269,20 @@ func TestDynamoVMLedger_SetState(t *testing.T) {
 	})
 }
 
-func TestDynamoVMLedger_List(t *testing.T) {
+func TestDynamoEnvLedger_ScanAll(t *testing.T) {
 	t.Parallel()
 
-	const imageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image:api"
-
-	t.Run("returns every state's records for the image in a single read", func(t *testing.T) {
+	t.Run("returns every binding's record in a single scan", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, _ := newTestDynamoVMLedger(t)
+		ledger, _ := newTestDynamoEnvLedger(t)
 		ctx := context.Background()
 		now := time.Now().UTC()
 
-		if err := ledger.Register(ctx, imageArn, "vm-provisioning", now); err != nil {
-			t.Fatalf("register vm-provisioning: %v", err)
+		if err := ledger.CreateBinding(ctx, "env-1", testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create env-1: %v", err)
 		}
-		if err := ledger.Register(ctx, imageArn, "vm-active", now); err != nil {
-			t.Fatalf("register vm-active: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, "vm-active", vmStateActive, "", now); err != nil {
-			t.Fatalf("set vm-active active: %v", err)
-		}
-		if err := ledger.Register(ctx, imageArn, "vm-idle", now); err != nil {
-			t.Fatalf("register vm-idle: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, "vm-idle", vmStateIdle, "", now); err != nil {
-			t.Fatalf("set vm-idle idle: %v", err)
-		}
-		if err := ledger.Register(ctx, imageArn, "vm-suspended", now); err != nil {
-			t.Fatalf("register vm-suspended: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, "vm-suspended", vmStateSuspended, "", now); err != nil {
-			t.Fatalf("set vm-suspended suspended: %v", err)
-		}
-
-		recs, err := ledger.List(ctx, imageArn)
-		if err != nil {
-			t.Fatalf("list: %v", err)
-		}
-		got := make(map[string]string, len(recs))
-		for _, rec := range recs {
-			got[rec.microvmID()] = rec.State
-		}
-		want := map[string]string{
-			"vm-provisioning": vmStateProvisioning,
-			"vm-active":       vmStateActive,
-			"vm-idle":         vmStateIdle,
-			"vm-suspended":    vmStateSuspended,
-		}
-		if len(got) != len(want) {
-			t.Fatalf("got %d records, want %d: %v", len(got), len(want), got)
-		}
-		for id, wantState := range want {
-			if got[id] != wantState {
-				t.Errorf("record %s State = %q, want %q", id, got[id], wantState)
-			}
-		}
-	})
-
-	t.Run("empty when the image has no vms", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, _ := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-
-		recs, err := ledger.List(ctx, imageArn)
-		if err != nil {
-			t.Fatalf("list: %v", err)
-		}
-		if len(recs) != 0 {
-			t.Errorf("len(recs) = %d, want 0", len(recs))
-		}
-	})
-
-	t.Run("deleting a vm removes it from the list", func(t *testing.T) {
-		t.Parallel()
-		ledger, _, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC()
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.Delete(ctx, imageArn, microvmID); err != nil {
-			t.Fatalf("delete: %v", err)
-		}
-
-		recs, err := ledger.List(ctx, imageArn)
-		if err != nil {
-			t.Fatalf("list: %v", err)
-		}
-		if len(recs) != 0 {
-			t.Errorf("len(recs) = %d, want 0", len(recs))
-		}
-	})
-
-	t.Run("vms under different images don't appear in each other's list", func(t *testing.T) {
-		t.Parallel()
-		ledger, _, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC()
-
-		const otherImageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image:other"
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		recs, err := ledger.List(ctx, otherImageArn)
-		if err != nil {
-			t.Fatalf("list for other image: %v", err)
-		}
-		if len(recs) != 0 {
-			t.Errorf("len(recs) for other image = %d, want 0", len(recs))
-		}
-	})
-}
-
-func TestDynamoVMLedger_ScanAll(t *testing.T) {
-	t.Parallel()
-
-	t.Run("returns every image's records in a single scan", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, _ := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC()
-
-		const otherImageArn = "arn:aws:lambda:us-east-1:123456789012:microvm-image:other"
-		if err := ledger.Register(ctx, imageArn, "vm-1", now); err != nil {
-			t.Fatalf("register vm-1: %v", err)
-		}
-		if err := ledger.Register(ctx, otherImageArn, "vm-2", now); err != nil {
-			t.Fatalf("register vm-2: %v", err)
+		if err := ledger.CreateBinding(ctx, "env-2", testLaunchSpec, OnVMLossReprovision, now); err != nil {
+			t.Fatalf("create env-2: %v", err)
 		}
 
 		recs, err := ledger.ScanAll(ctx)
@@ -467,22 +291,22 @@ func TestDynamoVMLedger_ScanAll(t *testing.T) {
 		}
 		got := make(map[string]string, len(recs))
 		for _, rec := range recs {
-			got[rec.microvmID()] = rec.imageArn()
+			got[rec.name()] = rec.OnVMLoss
 		}
-		want := map[string]string{"vm-1": imageArn, "vm-2": otherImageArn}
+		want := map[string]string{"env-1": OnVMLossGone, "env-2": OnVMLossReprovision}
 		if len(got) != len(want) {
 			t.Fatalf("got %d records, want %d: %v", len(got), len(want), got)
 		}
-		for id, wantArn := range want {
-			if got[id] != wantArn {
-				t.Errorf("record %s imageArn = %q, want %q", id, got[id], wantArn)
+		for name, wantPolicy := range want {
+			if got[name] != wantPolicy {
+				t.Errorf("record %s OnVMLoss = %q, want %q", name, got[name], wantPolicy)
 			}
 		}
 	})
 
-	t.Run("empty when the table has no vm records", func(t *testing.T) {
+	t.Run("empty when the table has no env records", func(t *testing.T) {
 		t.Parallel()
-		ledger, _, _ := newTestDynamoVMLedger(t)
+		ledger, _ := newTestDynamoEnvLedger(t)
 
 		recs, err := ledger.ScanAll(context.Background())
 		if err != nil {
@@ -495,11 +319,11 @@ func TestDynamoVMLedger_ScanAll(t *testing.T) {
 
 	t.Run("excludes the TICK#ALL lease item", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
+		ledger, name := newTestDynamoEnvLedger(t)
 		ctx := context.Background()
 
-		if err := ledger.Register(ctx, imageArn, microvmID, time.Now().UTC()); err != nil {
-			t.Fatalf("register: %v", err)
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, time.Now().UTC()); err != nil {
+			t.Fatalf("create binding: %v", err)
 		}
 		if _, err := ledger.ClaimTick(ctx, "owner-1", time.Now(), time.Minute); err != nil {
 			t.Fatalf("claim tick: %v", err)
@@ -513,14 +337,15 @@ func TestDynamoVMLedger_ScanAll(t *testing.T) {
 			t.Fatalf("len(recs) = %d, want 1 (the lease item must not appear): %v", len(recs), recs)
 		}
 	})
+
 }
 
-func TestDynamoVMLedger_ClaimTick(t *testing.T) {
+func TestDynamoEnvLedger_ClaimTick(t *testing.T) {
 	t.Parallel()
 
 	t.Run("first claim on an unclaimed lease succeeds", func(t *testing.T) {
 		t.Parallel()
-		ledger, _, _ := newTestDynamoVMLedger(t)
+		ledger, _ := newTestDynamoEnvLedger(t)
 
 		won, err := ledger.ClaimTick(context.Background(), "owner-1", time.Now(), time.Minute)
 		if err != nil {
@@ -533,7 +358,7 @@ func TestDynamoVMLedger_ClaimTick(t *testing.T) {
 
 	t.Run("same owner renews before the lease expires (regression: must not require expiry to reclaim)", func(t *testing.T) {
 		t.Parallel()
-		ledger, _, _ := newTestDynamoVMLedger(t)
+		ledger, _ := newTestDynamoEnvLedger(t)
 		ctx := context.Background()
 		now := time.Now()
 
@@ -551,7 +376,7 @@ func TestDynamoVMLedger_ClaimTick(t *testing.T) {
 
 	t.Run("a different owner cannot claim while the lease is still live", func(t *testing.T) {
 		t.Parallel()
-		ledger, _, _ := newTestDynamoVMLedger(t)
+		ledger, _ := newTestDynamoEnvLedger(t)
 		ctx := context.Background()
 		now := time.Now()
 
@@ -569,7 +394,7 @@ func TestDynamoVMLedger_ClaimTick(t *testing.T) {
 
 	t.Run("a different owner can claim after the lease expires (failover)", func(t *testing.T) {
 		t.Parallel()
-		ledger, _, _ := newTestDynamoVMLedger(t)
+		ledger, _ := newTestDynamoEnvLedger(t)
 		ctx := context.Background()
 		now := time.Now()
 
@@ -586,906 +411,209 @@ func TestDynamoVMLedger_ClaimTick(t *testing.T) {
 	})
 }
 
-func TestDynamoVMLedger_AcquireIdle(t *testing.T) {
-	t.Parallel()
-
-	t.Run("transitions idle to active, bumps version, and sets LastActivity to now", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC().Truncate(time.Second)
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "vm-1.example.com", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get before acquire: %v", err)
-		}
-
-		acquiredAt := now.Add(time.Minute)
-		if err := ledger.AcquireIdle(ctx, imageArn, microvmID, rec.Version, acquiredAt); err != nil {
-			t.Fatalf("acquire idle: %v", err)
-		}
-
-		got, ok, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after acquire: %v", err)
-		}
-		if !ok {
-			t.Fatal("get after acquire: ok = false, want true")
-		}
-		if got.State != vmStateActive {
-			t.Errorf("State = %q, want %q", got.State, vmStateActive)
-		}
-		if got.Version == rec.Version {
-			t.Errorf("Version = %q, want different from before acquiring (%q)", got.Version, rec.Version)
-		}
-		if !got.LastActivity.Equal(acquiredAt) {
-			t.Errorf("LastActivity = %v, want %v", got.LastActivity, acquiredAt)
-		}
-		if got.Endpoint != "vm-1.example.com" {
-			t.Errorf("Endpoint = %q, want %q (unchanged)", got.Endpoint, "vm-1.example.com")
-		}
-		if !got.CreatedAt.Equal(rec.CreatedAt) {
-			t.Errorf("CreatedAt = %v, want %v (unchanged)", got.CreatedAt, rec.CreatedAt)
-		}
-	})
-
-	t.Run("fails with errVMRecordClaimLost when the version no longer matches", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC()
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-
-		err = ledger.AcquireIdle(ctx, imageArn, microvmID, rec.Version+"-mismatch", now)
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
-		}
-	})
-
-	t.Run("fails with errVMRecordClaimLost when the record is no longer idle", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC()
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", now); err != nil {
-			t.Fatalf("set state active: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-
-		err = ledger.AcquireIdle(ctx, imageArn, microvmID, rec.Version, now)
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
-		}
-	})
-
-	t.Run("fails with errVMRecordClaimLost when the record doesn't exist", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-
-		err := ledger.AcquireIdle(context.Background(), imageArn, microvmID, "nonexistent-version", time.Now())
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
-		}
-	})
+// createSuspended is a test helper driving name's binding from CreateBinding
+// through to envStateSuspended with microvmID bound, via the same
+// ClaimForProvision -> SetState(running) -> TransitionState(suspended) path
+// acquireMicrovm/runProbeTick would, returning the record as of just after
+// that suspend.
+func createSuspended(t *testing.T, ledger *dynamoEnvLedger, name, microvmID string, now time.Time) envRecord {
+	t.Helper()
+	ctx := context.Background()
+	if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+		t.Fatalf("create binding: %v", err)
+	}
+	created, _, err := ledger.Get(ctx, name)
+	if err != nil {
+		t.Fatalf("get after create: %v", err)
+	}
+	if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(time.Minute).Unix(), now); err != nil {
+		t.Fatalf("claim for provision: %v", err)
+	}
+	if err := ledger.SetState(ctx, name, envStateRunning, microvmID, microvmID+".example.com"); err != nil {
+		t.Fatalf("set state running: %v", err)
+	}
+	running, _, err := ledger.Get(ctx, name)
+	if err != nil {
+		t.Fatalf("get after running: %v", err)
+	}
+	if err := ledger.TransitionState(ctx, name, envStateRunning, envStateSuspended, running.Version, now); err != nil {
+		t.Fatalf("transition to suspended: %v", err)
+	}
+	suspended, _, err := ledger.Get(ctx, name)
+	if err != nil {
+		t.Fatalf("get after suspend: %v", err)
+	}
+	return suspended
 }
 
-func TestDynamoVMLedger_ClaimForTermination(t *testing.T) {
+func TestDynamoEnvLedger_ResumeBinding(t *testing.T) {
 	t.Parallel()
 
-	t.Run("transitions the record to terminating and bumps its version when it is still idle at the expected version", func(t *testing.T) {
+	t.Run("transitions suspended to resuming, bumps version, and sets TransitionDeadline", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC()
+		ledger, name := newTestDynamoEnvLedger(t)
+		now := time.Now().UTC().Truncate(time.Second)
+		suspended := createSuspended(t, ledger, name, "vm-1", now)
 
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
+		deadline := now.Add(30 * time.Second).Unix()
+		if err := ledger.ResumeBinding(context.Background(), name, suspended.Version, deadline, now); err != nil {
+			t.Fatalf("resume binding: %v", err)
 		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "vm-1.example.com", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
+
+		got, ok, err := ledger.Get(context.Background(), name)
 		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-
-		if err := ledger.ClaimForTermination(ctx, imageArn, microvmID, vmStateIdle, rec.Version); err != nil {
-			t.Fatalf("claim idle for termination: %v", err)
-		}
-
-		got, ok, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after claim: %v", err)
+			t.Fatalf("get after resume claim: %v", err)
 		}
 		if !ok {
-			t.Fatal("get after claim: ok = false, want true (claim transitions in place, it doesn't delete)")
+			t.Fatal("get after resume claim: ok = false, want true")
 		}
-		if got.State != vmStateTerminating {
-			t.Errorf("State = %q, want %q", got.State, vmStateTerminating)
+		if got.State != envStateResuming {
+			t.Errorf("State = %q, want %q", got.State, envStateResuming)
 		}
-		if got.Version == rec.Version {
-			t.Errorf("Version = %q, want different from before claiming (%q)", got.Version, rec.Version)
+		if got.Version == suspended.Version {
+			t.Errorf("Version = %q, want different from before claiming (%q)", got.Version, suspended.Version)
 		}
-		if got.Endpoint != "vm-1.example.com" {
-			t.Errorf("Endpoint = %q, want %q (unchanged)", got.Endpoint, "vm-1.example.com")
+		if got.TransitionDeadline != deadline {
+			t.Errorf("TransitionDeadline = %d, want %d", got.TransitionDeadline, deadline)
 		}
-	})
-
-	t.Run("fails with errVMRecordClaimLost when the version no longer matches", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC()
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-
-		err = ledger.ClaimForTermination(ctx, imageArn, microvmID, vmStateIdle, rec.Version+"-mismatch")
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
-		}
-		if _, ok, err := ledger.Get(ctx, imageArn, microvmID); err != nil {
-			t.Fatalf("get after failed claim: %v", err)
-		} else if !ok {
-			t.Fatal("get after failed claim: ok = false, want true (record must survive a lost claim)")
+		if got.MicrovmID != "vm-1" {
+			t.Errorf("MicrovmID = %q, want %q (unchanged — same microvm is being resumed)", got.MicrovmID, "vm-1")
 		}
 	})
 
-	t.Run("fails with errVMRecordClaimLost when the record is no longer idle", func(t *testing.T) {
+	t.Run("fails with errEnvRecordClaimLost when the version no longer matches", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
+		ledger, name := newTestDynamoEnvLedger(t)
 		now := time.Now().UTC()
+		suspended := createSuspended(t, ledger, name, "vm-1", now)
 
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", now); err != nil {
-			t.Fatalf("set state active: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-
-		err = ledger.ClaimForTermination(ctx, imageArn, microvmID, vmStateIdle, rec.Version)
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
+		err := ledger.ResumeBinding(context.Background(), name, suspended.Version+"-mismatch", now.Add(30*time.Second).Unix(), now)
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost", err)
 		}
 	})
 
-	t.Run("re-claiming an already-terminating record at its current version bumps the version again and succeeds", func(t *testing.T) {
+	t.Run("fails with errEnvRecordClaimLost when the record is running, not suspended", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
+		ledger, name := newTestDynamoEnvLedger(t)
 		ctx := context.Background()
 		now := time.Now().UTC()
 
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
 		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
+		created, _, _ := ledger.Get(ctx, name)
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(time.Minute).Unix(), now); err != nil {
+			t.Fatalf("claim for provision: %v", err)
 		}
-		rec, ok, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
+		if err := ledger.SetState(ctx, name, envStateRunning, "vm-1", "vm-1.example.com"); err != nil {
+			t.Fatalf("set state running: %v", err)
 		}
-		if !ok {
-			t.Fatal("get: ok = false, want true")
+		running, _, _ := ledger.Get(ctx, name)
+
+		err := ledger.ResumeBinding(ctx, name, running.Version, now.Add(30*time.Second).Unix(), now)
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost", err)
 		}
-		if err := ledger.ClaimForTermination(ctx, imageArn, microvmID, vmStateIdle, rec.Version); err != nil {
-			t.Fatalf("claim idle for termination: %v", err)
+	})
+
+	t.Run("a stale resuming record (TransitionDeadline elapsed) can be re-claimed (stale-takeover)", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		now := time.Now().UTC()
+		suspended := createSuspended(t, ledger, name, "vm-1", now)
+
+		if err := ledger.ResumeBinding(context.Background(), name, suspended.Version, now.Add(-time.Second).Unix(), now); err != nil {
+			t.Fatalf("first resume claim (immediately-elapsed deadline): %v", err)
 		}
-		terminating, ok, err := ledger.Get(ctx, imageArn, microvmID)
+		resuming, _, err := ledger.Get(context.Background(), name)
 		if err != nil {
 			t.Fatalf("get after first claim: %v", err)
 		}
-		if !ok {
-			t.Fatal("get after first claim: ok = false, want true")
+		if resuming.State != envStateResuming {
+			t.Fatalf("State = %q, want %q", resuming.State, envStateResuming)
 		}
 
-		// A later tick that re-discovers this vmStateTerminating record (see
-		// runProbeTick's intercept, consumer.go) claims it again at its
-		// current State/Version to retry a failed TerminateMicrovm.
-		if err := ledger.ClaimForTermination(ctx, imageArn, microvmID, vmStateTerminating, terminating.Version); err != nil {
-			t.Fatalf("re-claim terminating for termination: %v", err)
+		takeoverDeadline := now.Add(30 * time.Second).Unix()
+		if err := ledger.ResumeBinding(context.Background(), name, resuming.Version, takeoverDeadline, now.Add(time.Millisecond)); err != nil {
+			t.Fatalf("stale-takeover resume claim: %v", err)
 		}
 
-		got, ok, err := ledger.Get(ctx, imageArn, microvmID)
+		got, _, err := ledger.Get(context.Background(), name)
 		if err != nil {
-			t.Fatalf("get after re-claim: %v", err)
+			t.Fatalf("get after takeover: %v", err)
 		}
-		if !ok {
-			t.Fatal("get after re-claim: ok = false, want true")
+		if got.State != envStateResuming {
+			t.Errorf("State = %q, want %q", got.State, envStateResuming)
 		}
-		if got.State != vmStateTerminating {
-			t.Errorf("State = %q, want %q", got.State, vmStateTerminating)
-		}
-		if got.Version == terminating.Version {
-			t.Errorf("Version = %q, want different from before re-claiming (%q)", got.Version, terminating.Version)
+		if got.TransitionDeadline != takeoverDeadline {
+			t.Errorf("TransitionDeadline = %d, want %d (advanced by the takeover)", got.TransitionDeadline, takeoverDeadline)
 		}
 	})
 
-	t.Run("fails with errVMRecordClaimLost when the record doesn't exist", func(t *testing.T) {
+	t.Run("a resuming record whose TransitionDeadline has not yet elapsed cannot be re-claimed", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-
-		err := ledger.ClaimForTermination(context.Background(), imageArn, microvmID, vmStateIdle, "nonexistent-version")
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
-		}
-	})
-}
-
-// TestDynamoVMLedger_AcquireIdleVsClaimForTermination_singleWinner is the
-// required concurrency regression test for the
-// terminate-vs-MicroVM-Selection-Tier-1-acquire invariant (see
-// claimAndTerminate's doc comment): MicroVM Selection Tier 1 placement
-// (AcquireIdle) and the idle-timeout terminate path
-// (ClaimForTermination) racing for the same idle vmRecord must produce
-// exactly one winner, never both and never neither.
-func TestDynamoVMLedger_AcquireIdleVsClaimForTermination_singleWinner(t *testing.T) {
-	t.Parallel()
-
-	for trial := range 20 {
-		t.Run(fmt.Sprintf("trial %d", trial), func(t *testing.T) {
-			t.Parallel()
-			ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-			ctx := context.Background()
-			now := time.Now().UTC()
-
-			if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-				t.Fatalf("register: %v", err)
-			}
-			if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "vm-1.example.com", now); err != nil {
-				t.Fatalf("set state idle: %v", err)
-			}
-			rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-			if err != nil {
-				t.Fatalf("get: %v", err)
-			}
-
-			var wg sync.WaitGroup
-			var acquireErr, claimErr error
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				acquireErr = ledger.AcquireIdle(ctx, imageArn, microvmID, rec.Version, now)
-			}()
-			go func() {
-				defer wg.Done()
-				claimErr = ledger.ClaimForTermination(ctx, imageArn, microvmID, vmStateIdle, rec.Version)
-			}()
-			wg.Wait()
-
-			acquireWon := acquireErr == nil
-			claimWon := claimErr == nil
-			if acquireWon == claimWon {
-				t.Fatalf("acquireErr = %v, claimErr = %v: want exactly one nil", acquireErr, claimErr)
-			}
-			if !acquireWon && !errors.Is(acquireErr, errVMRecordClaimLost) {
-				t.Errorf("acquireErr = %v, want errVMRecordClaimLost", acquireErr)
-			}
-			if !claimWon && !errors.Is(claimErr, errVMRecordClaimLost) {
-				t.Errorf("claimErr = %v, want errVMRecordClaimLost", claimErr)
-			}
-
-			got, ok, err := ledger.Get(ctx, imageArn, microvmID)
-			if err != nil {
-				t.Fatalf("get after race: %v", err)
-			}
-			switch {
-			case acquireWon && !ok:
-				t.Error("AcquireIdle won but the record is gone")
-			case acquireWon && got.State != vmStateActive:
-				t.Errorf("AcquireIdle won but State = %q, want %q", got.State, vmStateActive)
-			case claimWon && !ok:
-				t.Error("ClaimForTermination won but the record is gone")
-			case claimWon && got.State != vmStateTerminating:
-				t.Errorf("ClaimForTermination won but State = %q, want %q", got.State, vmStateTerminating)
-			}
-		})
-	}
-}
-
-func TestDynamoVMLedger_ClaimIdleForSuspend(t *testing.T) {
-	t.Parallel()
-
-	t.Run("transitions idle to suspended and bumps version", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC().Truncate(time.Second)
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "vm-1.example.com", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get before claim: %v", err)
-		}
-
-		shortExpiresAt := now.Add(time.Hour).Unix()
-		if err := ledger.ClaimIdleForSuspend(ctx, imageArn, microvmID, rec.Version, shortExpiresAt); err != nil {
-			t.Fatalf("claim idle for suspend: %v", err)
-		}
-
-		got, ok, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after claim: %v", err)
-		}
-		if !ok {
-			t.Fatal("get after claim: ok = false, want true")
-		}
-		if got.State != vmStateSuspended {
-			t.Errorf("State = %q, want %q", got.State, vmStateSuspended)
-		}
-		if got.Version == rec.Version {
-			t.Errorf("Version = %q, want different from before claiming (%q)", got.Version, rec.Version)
-		}
-		if got.Endpoint != "vm-1.example.com" {
-			t.Errorf("Endpoint = %q, want %q (unchanged)", got.Endpoint, "vm-1.example.com")
-		}
-	})
-
-	t.Run("fails with errVMRecordClaimLost when the version no longer matches", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
+		ledger, name := newTestDynamoEnvLedger(t)
 		now := time.Now().UTC()
+		suspended := createSuspended(t, ledger, name, "vm-1", now)
 
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
+		liveDeadline := now.Add(30 * time.Second).Unix()
+		if err := ledger.ResumeBinding(context.Background(), name, suspended.Version, liveDeadline, now); err != nil {
+			t.Fatalf("first resume claim: %v", err)
 		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
+		resuming, _, err := ledger.Get(context.Background(), name)
 		if err != nil {
-			t.Fatalf("get: %v", err)
+			t.Fatalf("get after first claim: %v", err)
 		}
 
-		err = ledger.ClaimIdleForSuspend(ctx, imageArn, microvmID, rec.Version+"-mismatch", now.Add(time.Hour).Unix())
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
-		}
-		got, ok, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after failed claim: %v", err)
-		}
-		if !ok || got.State != vmStateIdle {
-			t.Errorf("State = %q, want %q (unchanged, record survives a lost claim)", got.State, vmStateIdle)
+		// A second caller observing the same still-live resuming record must
+		// not be able to re-claim it: this is what prevents a redundant
+		// concurrent ResumeMicrovm from being driven while the first winner
+		// is still within its own deadline.
+		err = ledger.ResumeBinding(context.Background(), name, resuming.Version, now.Add(60*time.Second).Unix(), now)
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost (deadline still live)", err)
 		}
 	})
 
-	t.Run("fails with errVMRecordClaimLost when the record is no longer idle", func(t *testing.T) {
+	t.Run("fails with errEnvRecordClaimLost when the record doesn't exist", func(t *testing.T) {
 		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC()
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", now); err != nil {
-			t.Fatalf("set state active: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-
-		err = ledger.ClaimIdleForSuspend(ctx, imageArn, microvmID, rec.Version, now.Add(time.Hour).Unix())
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
-		}
-	})
-
-	t.Run("fails with errVMRecordClaimLost when the record doesn't exist", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-
-		err := ledger.ClaimIdleForSuspend(context.Background(), imageArn, microvmID, "nonexistent-version", time.Now().Add(time.Hour).Unix())
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
-		}
-	})
-
-	t.Run("shortens ExpiresAt to the suspend window instead of leaving the 8h registration TTL", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC().Truncate(time.Second)
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		registered, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get before claim: %v", err)
-		}
-
-		shortExpiresAt := now.Add(45 * time.Minute).Unix()
-		if err := ledger.ClaimIdleForSuspend(ctx, imageArn, microvmID, rec.Version, shortExpiresAt); err != nil {
-			t.Fatalf("claim idle for suspend: %v", err)
-		}
-
-		got, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after claim: %v", err)
-		}
-		if got.ExpiresAt != shortExpiresAt {
-			t.Errorf("ExpiresAt = %d, want %d (shortened to the suspend window)", got.ExpiresAt, shortExpiresAt)
-		}
-		if got.ExpiresAt == registered.ExpiresAt {
-			t.Errorf("ExpiresAt = %d, want different from the original 8h registration TTL (%d)", got.ExpiresAt, registered.ExpiresAt)
-		}
-	})
-
-	t.Run("AcquireSuspended restores ExpiresAt to CreatedAt+8h after the suspend window shortened it", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC().Truncate(time.Second)
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		registered, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get before claim: %v", err)
-		}
-
-		if err := ledger.ClaimIdleForSuspend(ctx, imageArn, microvmID, rec.Version, now.Add(45*time.Minute).Unix()); err != nil {
-			t.Fatalf("claim idle for suspend: %v", err)
-		}
-		suspended, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after suspend: %v", err)
-		}
-
-		resumedAt := now.Add(time.Hour)
-		restoredExpiresAt := registered.CreatedAt.Add(microvmMaxLifetimeSeconds * time.Second).Unix()
-		if err := ledger.AcquireSuspended(ctx, imageArn, microvmID, suspended.Version, restoredExpiresAt, resumedAt); err != nil {
-			t.Fatalf("acquire suspended: %v", err)
-		}
-
-		got, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after acquire: %v", err)
-		}
-		if got.ExpiresAt != registered.ExpiresAt {
-			t.Errorf("ExpiresAt = %d, want %d (restored to CreatedAt+8h, matching Register's own TTL)", got.ExpiresAt, registered.ExpiresAt)
-		}
-	})
-}
-
-func TestDynamoVMLedger_AcquireSuspended(t *testing.T) {
-	t.Parallel()
-
-	t.Run("transitions suspended to active, bumps version, and sets LastActivity to now", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC().Truncate(time.Second)
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "vm-1.example.com", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-		if err := ledger.ClaimIdleForSuspend(ctx, imageArn, microvmID, rec.Version, now.Add(time.Hour).Unix()); err != nil {
-			t.Fatalf("claim idle for suspend: %v", err)
-		}
-		suspended, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after suspend: %v", err)
-		}
-
-		resumedAt := now.Add(time.Hour)
-		restoredExpiresAt := now.Add(microvmMaxLifetimeSeconds * time.Second).Unix()
-		if err := ledger.AcquireSuspended(ctx, imageArn, microvmID, suspended.Version, restoredExpiresAt, resumedAt); err != nil {
-			t.Fatalf("acquire suspended: %v", err)
-		}
-
-		got, ok, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after acquire: %v", err)
-		}
-		if !ok {
-			t.Fatal("get after acquire: ok = false, want true")
-		}
-		if got.State != vmStateActive {
-			t.Errorf("State = %q, want %q", got.State, vmStateActive)
-		}
-		if got.Version == suspended.Version {
-			t.Errorf("Version = %q, want different from before acquiring (%q)", got.Version, suspended.Version)
-		}
-		if !got.LastActivity.Equal(resumedAt) {
-			t.Errorf("LastActivity = %v, want %v", got.LastActivity, resumedAt)
-		}
-		if got.Endpoint != "vm-1.example.com" {
-			t.Errorf("Endpoint = %q, want %q (unchanged)", got.Endpoint, "vm-1.example.com")
-		}
-		if got.ExpiresAt != restoredExpiresAt {
-			t.Errorf("ExpiresAt = %d, want %d (restored to the full lifetime)", got.ExpiresAt, restoredExpiresAt)
-		}
-	})
-
-	t.Run("fails with errVMRecordClaimLost when the version no longer matches", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC()
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-		if err := ledger.ClaimIdleForSuspend(ctx, imageArn, microvmID, rec.Version, now.Add(time.Hour).Unix()); err != nil {
-			t.Fatalf("claim idle for suspend: %v", err)
-		}
-		suspended, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after suspend: %v", err)
-		}
-
-		err = ledger.AcquireSuspended(ctx, imageArn, microvmID, suspended.Version+"-mismatch", now.Add(microvmMaxLifetimeSeconds*time.Second).Unix(), now)
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
-		}
-	})
-
-	t.Run("fails with errVMRecordClaimLost when the record is not suspended", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-		now := time.Now().UTC()
-
-		if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "", now); err != nil {
-			t.Fatalf("set state idle: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get: %v", err)
-		}
-
-		err = ledger.AcquireSuspended(ctx, imageArn, microvmID, rec.Version, now.Add(microvmMaxLifetimeSeconds*time.Second).Unix(), now)
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
-		}
-	})
-
-	t.Run("fails with errVMRecordClaimLost when the record doesn't exist", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-
+		ledger, name := newTestDynamoEnvLedger(t)
 		now := time.Now()
-		err := ledger.AcquireSuspended(context.Background(), imageArn, microvmID, "nonexistent-version", now.Add(microvmMaxLifetimeSeconds*time.Second).Unix(), now)
-		if !errors.Is(err, errVMRecordClaimLost) {
-			t.Fatalf("err = %v, want errVMRecordClaimLost", err)
+
+		err := ledger.ResumeBinding(context.Background(), name, "nonexistent-version", now.Add(30*time.Second).Unix(), now)
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost", err)
 		}
 	})
 }
 
-func TestDynamoVMLedger_TransitionState(t *testing.T) {
-	t.Parallel()
-
-	baseTime := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
-
-	t.Run("active から idle への遷移で LastActivity が now になる", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-
-		if err := ledger.Register(ctx, imageArn, microvmID, baseTime); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", baseTime); err != nil {
-			t.Fatalf("set state active: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get before transition: %v", err)
-		}
-
-		t1 := baseTime.Add(time.Hour)
-		if err := ledger.TransitionState(ctx, imageArn, microvmID, vmStateActive, vmStateIdle, rec.Version, t1); err != nil {
-			t.Fatalf("transition active to idle: %v", err)
-		}
-
-		got, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after transition: %v", err)
-		}
-		if !got.LastActivity.Equal(t1) {
-			t.Errorf("LastActivity = %v, want %v", got.LastActivity, t1)
-		}
-	})
-
-	t.Run("idle から idle への継続では LastActivity が保持される", func(t *testing.T) {
-		t.Parallel()
-		ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-		ctx := context.Background()
-
-		if err := ledger.Register(ctx, imageArn, microvmID, baseTime); err != nil {
-			t.Fatalf("register: %v", err)
-		}
-		if err := ledger.SetState(ctx, imageArn, microvmID, vmStateActive, "", baseTime); err != nil {
-			t.Fatalf("set state active: %v", err)
-		}
-		rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get before first transition: %v", err)
-		}
-
-		t1 := baseTime.Add(time.Hour)
-		if err := ledger.TransitionState(ctx, imageArn, microvmID, vmStateActive, vmStateIdle, rec.Version, t1); err != nil {
-			t.Fatalf("transition active to idle: %v", err)
-		}
-		idle, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after first transition: %v", err)
-		}
-
-		t2 := baseTime.Add(2 * time.Hour)
-		if err := ledger.TransitionState(ctx, imageArn, microvmID, vmStateIdle, vmStateIdle, idle.Version, t2); err != nil {
-			t.Fatalf("transition idle to idle: %v", err)
-		}
-
-		got, _, err := ledger.Get(ctx, imageArn, microvmID)
-		if err != nil {
-			t.Fatalf("get after second transition: %v", err)
-		}
-		if !got.LastActivity.Equal(t1) {
-			t.Errorf("LastActivity = %v, want %v (preserved from the first idle transition, not %v)", got.LastActivity, t1, t2)
-		}
-	})
-}
-
-// TestDynamoVMLedger_AcquireIdleVsClaimIdleForSuspend_singleWinner is the T6
-// analog of TestDynamoVMLedger_AcquireIdleVsClaimForTermination_singleWinner:
-// MicroVM Selection Tier 1 placement (AcquireIdle) and the idle-timeout
-// suspend path (ClaimIdleForSuspend) racing for the same idle vmRecord must
-// produce exactly one winner, never both and never neither.
-func TestDynamoVMLedger_AcquireIdleVsClaimIdleForSuspend_singleWinner(t *testing.T) {
+// TestDynamoEnvLedger_ResumeBindingVsResumeBinding_singleWinner is the
+// required concurrency regression test for resume serialization (the
+// "急所"/critical point of this slice's concurrency model reversal): two
+// concurrent ResumeBinding calls racing for the same suspended binding must
+// produce exactly one winner, never both and never neither — otherwise two
+// ResumeMicrovm calls would be driven for the same binding.
+func TestDynamoEnvLedger_ResumeBindingVsResumeBinding_singleWinner(t *testing.T) {
 	t.Parallel()
 
 	for trial := range 20 {
 		t.Run(fmt.Sprintf("trial %d", trial), func(t *testing.T) {
 			t.Parallel()
-			ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-			ctx := context.Background()
+			ledger, name := newTestDynamoEnvLedger(t)
 			now := time.Now().UTC()
+			suspended := createSuspended(t, ledger, name, "vm-1", now)
 
-			if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-				t.Fatalf("register: %v", err)
-			}
-			if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "vm-1.example.com", now); err != nil {
-				t.Fatalf("set state idle: %v", err)
-			}
-			rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-			if err != nil {
-				t.Fatalf("get: %v", err)
-			}
-
-			var wg sync.WaitGroup
-			var acquireErr, claimErr error
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				acquireErr = ledger.AcquireIdle(ctx, imageArn, microvmID, rec.Version, now)
-			}()
-			go func() {
-				defer wg.Done()
-				claimErr = ledger.ClaimIdleForSuspend(ctx, imageArn, microvmID, rec.Version, now.Add(time.Hour).Unix())
-			}()
-			wg.Wait()
-
-			acquireWon := acquireErr == nil
-			claimWon := claimErr == nil
-			if acquireWon == claimWon {
-				t.Fatalf("acquireErr = %v, claimErr = %v: want exactly one nil", acquireErr, claimErr)
-			}
-			if !acquireWon && !errors.Is(acquireErr, errVMRecordClaimLost) {
-				t.Errorf("acquireErr = %v, want errVMRecordClaimLost", acquireErr)
-			}
-			if !claimWon && !errors.Is(claimErr, errVMRecordClaimLost) {
-				t.Errorf("claimErr = %v, want errVMRecordClaimLost", claimErr)
-			}
-
-			got, ok, err := ledger.Get(ctx, imageArn, microvmID)
-			if err != nil {
-				t.Fatalf("get after race: %v", err)
-			}
-			if !ok {
-				t.Fatal("get after race: record should still exist either way")
-			}
-			switch {
-			case acquireWon && got.State != vmStateActive:
-				t.Errorf("AcquireIdle won but State = %q, want %q", got.State, vmStateActive)
-			case claimWon && got.State != vmStateSuspended:
-				t.Errorf("ClaimIdleForSuspend won but State = %q, want %q", got.State, vmStateSuspended)
-			}
-		})
-	}
-}
-
-// TestDynamoVMLedger_AcquireIdleVsTransitionState_singleWinner is A1's
-// regression test: a probe tick's version-conditioned idle observation
-// (TransitionState) and MicroVM Selection Tier 1 placement (AcquireIdle)
-// racing for the same idle vmRecord must produce exactly one winner. If
-// AcquireIdle wins, the tick's transition must be rejected rather than
-// pushed through, so the record's final state stays vmStateActive — never
-// clobbered back to idle by a tick that observed a now-stale version.
-func TestDynamoVMLedger_AcquireIdleVsTransitionState_singleWinner(t *testing.T) {
-	t.Parallel()
-
-	for trial := range 20 {
-		t.Run(fmt.Sprintf("trial %d", trial), func(t *testing.T) {
-			t.Parallel()
-			ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-			ctx := context.Background()
-			now := time.Now().UTC()
-
-			if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-				t.Fatalf("register: %v", err)
-			}
-			if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "vm-1.example.com", now); err != nil {
-				t.Fatalf("set state idle: %v", err)
-			}
-			rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-			if err != nil {
-				t.Fatalf("get: %v", err)
-			}
-
-			var wg sync.WaitGroup
-			var acquireErr, tickErr error
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				acquireErr = ledger.AcquireIdle(ctx, imageArn, microvmID, rec.Version, now)
-			}()
-			go func() {
-				defer wg.Done()
-				tickErr = ledger.TransitionState(ctx, imageArn, microvmID, vmStateIdle, vmStateIdle, rec.Version, now)
-			}()
-			wg.Wait()
-
-			acquireWon := acquireErr == nil
-			tickWon := tickErr == nil
-			if acquireWon == tickWon {
-				t.Fatalf("acquireErr = %v, tickErr = %v: want exactly one nil", acquireErr, tickErr)
-			}
-			if !acquireWon && !errors.Is(acquireErr, errVMRecordClaimLost) {
-				t.Errorf("acquireErr = %v, want errVMRecordClaimLost", acquireErr)
-			}
-			if !tickWon && !errors.Is(tickErr, errVMRecordClaimLost) {
-				t.Errorf("tickErr = %v, want errVMRecordClaimLost", tickErr)
-			}
-
-			got, ok, err := ledger.Get(ctx, imageArn, microvmID)
-			if err != nil {
-				t.Fatalf("get after race: %v", err)
-			}
-			if !ok {
-				t.Fatal("get after race: record should still exist either way")
-			}
-			switch {
-			case acquireWon && got.State != vmStateActive:
-				t.Errorf("AcquireIdle won but State = %q, want %q", got.State, vmStateActive)
-			case tickWon && got.State != vmStateIdle:
-				t.Errorf("tick's idle transition won but State = %q, want %q", got.State, vmStateIdle)
-			}
-		})
-	}
-}
-
-// TestDynamoVMLedger_AcquireSuspendedVsAcquireSuspended_singleWinner covers
-// MicroVM Selection Tier 2 placement's own self-race, previously untested:
-// two concurrent AcquireSuspended calls for the same suspended vmRecord must
-// produce exactly one winner, never both and never neither.
-func TestDynamoVMLedger_AcquireSuspendedVsAcquireSuspended_singleWinner(t *testing.T) {
-	t.Parallel()
-
-	for trial := range 20 {
-		t.Run(fmt.Sprintf("trial %d", trial), func(t *testing.T) {
-			t.Parallel()
-			ledger, imageArn, microvmID := newTestDynamoVMLedger(t)
-			ctx := context.Background()
-			now := time.Now().UTC()
-
-			if err := ledger.Register(ctx, imageArn, microvmID, now); err != nil {
-				t.Fatalf("register: %v", err)
-			}
-			if err := ledger.SetState(ctx, imageArn, microvmID, vmStateIdle, "vm-1.example.com", now); err != nil {
-				t.Fatalf("set state idle: %v", err)
-			}
-			rec, _, err := ledger.Get(ctx, imageArn, microvmID)
-			if err != nil {
-				t.Fatalf("get: %v", err)
-			}
-			if err := ledger.ClaimIdleForSuspend(ctx, imageArn, microvmID, rec.Version, now.Add(time.Hour).Unix()); err != nil {
-				t.Fatalf("claim idle for suspend: %v", err)
-			}
-			suspended, _, err := ledger.Get(ctx, imageArn, microvmID)
-			if err != nil {
-				t.Fatalf("get after suspend: %v", err)
-			}
-
-			expiresAt := now.Add(microvmMaxLifetimeSeconds * time.Second).Unix()
 			var wg sync.WaitGroup
 			var firstErr, secondErr error
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				firstErr = ledger.AcquireSuspended(ctx, imageArn, microvmID, suspended.Version, expiresAt, now)
+				firstErr = ledger.ResumeBinding(context.Background(), name, suspended.Version, now.Add(30*time.Second).Unix(), now)
 			}()
 			go func() {
 				defer wg.Done()
-				secondErr = ledger.AcquireSuspended(ctx, imageArn, microvmID, suspended.Version, expiresAt, now)
+				secondErr = ledger.ResumeBinding(context.Background(), name, suspended.Version, now.Add(30*time.Second).Unix(), now)
 			}()
 			wg.Wait()
 
@@ -1494,25 +622,479 @@ func TestDynamoVMLedger_AcquireSuspendedVsAcquireSuspended_singleWinner(t *testi
 			if firstWon == secondWon {
 				t.Fatalf("firstErr = %v, secondErr = %v: want exactly one nil", firstErr, secondErr)
 			}
-			if !firstWon && !errors.Is(firstErr, errVMRecordClaimLost) {
-				t.Errorf("firstErr = %v, want errVMRecordClaimLost", firstErr)
+			if !firstWon && !errors.Is(firstErr, errEnvRecordClaimLost) {
+				t.Errorf("firstErr = %v, want errEnvRecordClaimLost", firstErr)
 			}
-			if !secondWon && !errors.Is(secondErr, errVMRecordClaimLost) {
-				t.Errorf("secondErr = %v, want errVMRecordClaimLost", secondErr)
+			if !secondWon && !errors.Is(secondErr, errEnvRecordClaimLost) {
+				t.Errorf("secondErr = %v, want errEnvRecordClaimLost", secondErr)
 			}
 
-			got, ok, err := ledger.Get(ctx, imageArn, microvmID)
+			got, ok, err := ledger.Get(context.Background(), name)
 			if err != nil {
 				t.Fatalf("get after race: %v", err)
 			}
-			if !ok {
-				t.Fatal("get after race: record should still exist")
-			}
-			if got.State != vmStateActive {
-				t.Errorf("State = %q, want %q", got.State, vmStateActive)
+			if !ok || got.State != envStateResuming {
+				t.Errorf("State = %q (ok=%v), want %q", got.State, ok, envStateResuming)
 			}
 		})
 	}
+}
+
+func TestDynamoEnvLedger_ClaimForProvision(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a freshly created binding (provisioning, TransitionDeadline 0) can be claimed immediately — no separate first-launch path needed", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+
+		deadline := now.Add(60 * time.Second).Unix()
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, deadline, now); err != nil {
+			t.Fatalf("claim for provision: %v", err)
+		}
+
+		got, ok, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after claim: %v", err)
+		}
+		if !ok {
+			t.Fatal("get after claim: ok = false, want true")
+		}
+		if got.State != envStateProvisioning {
+			t.Errorf("State = %q, want %q", got.State, envStateProvisioning)
+		}
+		if got.Version == created.Version {
+			t.Errorf("Version = %q, want different from before claiming (%q)", got.Version, created.Version)
+		}
+		if got.TransitionDeadline != deadline {
+			t.Errorf("TransitionDeadline = %d, want %d", got.TransitionDeadline, deadline)
+		}
+	})
+
+	t.Run("a lost binding can be claimed for reprovision", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossReprovision, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, _ := ledger.Get(ctx, name)
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(time.Minute).Unix(), now); err != nil {
+			t.Fatalf("initial claim: %v", err)
+		}
+		if err := ledger.SetState(ctx, name, envStateRunning, "vm-1", "vm-1.example.com"); err != nil {
+			t.Fatalf("set state running: %v", err)
+		}
+		if err := ledger.MarkLost(ctx, name, "vm-1"); err != nil {
+			t.Fatalf("mark lost: %v", err)
+		}
+		lost, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after mark lost: %v", err)
+		}
+
+		deadline := now.Add(60 * time.Second).Unix()
+		if err := ledger.ClaimForProvision(ctx, name, lost.Version, deadline, now); err != nil {
+			t.Fatalf("reprovision claim: %v", err)
+		}
+
+		got, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after reprovision claim: %v", err)
+		}
+		if got.State != envStateProvisioning {
+			t.Errorf("State = %q, want %q", got.State, envStateProvisioning)
+		}
+	})
+
+	t.Run("fails with errEnvRecordClaimLost when the version no longer matches", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, _ := ledger.Get(ctx, name)
+
+		err := ledger.ClaimForProvision(ctx, name, created.Version+"-mismatch", now.Add(time.Minute).Unix(), now)
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost", err)
+		}
+	})
+
+	t.Run("fails with errEnvRecordClaimLost when the record is running", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, _ := ledger.Get(ctx, name)
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(time.Minute).Unix(), now); err != nil {
+			t.Fatalf("initial claim: %v", err)
+		}
+		if err := ledger.SetState(ctx, name, envStateRunning, "vm-1", "vm-1.example.com"); err != nil {
+			t.Fatalf("set state running: %v", err)
+		}
+		running, _, _ := ledger.Get(ctx, name)
+
+		err := ledger.ClaimForProvision(ctx, name, running.Version, now.Add(time.Minute).Unix(), now)
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost", err)
+		}
+	})
+
+	// This is the regression test for the double-RunMicrovm hazard: without
+	// ClaimForProvision advancing TransitionDeadline into the future on a
+	// successful claim, a second caller observing the same still-provisioning
+	// record (with the original CreateBinding's TransitionDeadline 0, never
+	// updated) would treat it as stale and win a redundant claim, driving a
+	// second RunMicrovm for the same binding.
+	t.Run("claiming again immediately after a successful claim fails (TransitionDeadline was advanced, not left elapsed)", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, _ := ledger.Get(ctx, name)
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(60*time.Second).Unix(), now); err != nil {
+			t.Fatalf("first claim: %v", err)
+		}
+		provisioning, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after first claim: %v", err)
+		}
+
+		err = ledger.ClaimForProvision(ctx, name, provisioning.Version, now.Add(60*time.Second).Unix(), now)
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost (deadline still live, must not be claimable again)", err)
+		}
+	})
+
+	t.Run("a stale provisioning record (TransitionDeadline elapsed) can be re-claimed (stale-takeover)", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, _ := ledger.Get(ctx, name)
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(-time.Second).Unix(), now); err != nil {
+			t.Fatalf("first claim (immediately-elapsed deadline): %v", err)
+		}
+		stale, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after first claim: %v", err)
+		}
+
+		takeoverDeadline := now.Add(60 * time.Second).Unix()
+		if err := ledger.ClaimForProvision(ctx, name, stale.Version, takeoverDeadline, now.Add(time.Millisecond)); err != nil {
+			t.Fatalf("stale-takeover claim: %v", err)
+		}
+
+		got, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after takeover: %v", err)
+		}
+		if got.TransitionDeadline != takeoverDeadline {
+			t.Errorf("TransitionDeadline = %d, want %d (advanced by the takeover)", got.TransitionDeadline, takeoverDeadline)
+		}
+	})
+
+	t.Run("fails with errEnvRecordClaimLost when the record doesn't exist", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		now := time.Now()
+
+		err := ledger.ClaimForProvision(context.Background(), name, "nonexistent-version", now.Add(time.Minute).Unix(), now)
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost", err)
+		}
+	})
+}
+
+// TestDynamoEnvLedger_ClaimForProvisionVsClaimForProvision_singleWinner is
+// ResumeBindingVsResumeBinding's counterpart for provisioning: two
+// concurrent ClaimForProvision calls racing for the same lost binding must
+// produce exactly one winner — otherwise two RunMicrovm calls would be
+// driven for the same binding, breaking the 1-binding-1-MicroVM invariant.
+func TestDynamoEnvLedger_ClaimForProvisionVsClaimForProvision_singleWinner(t *testing.T) {
+	t.Parallel()
+
+	for trial := range 20 {
+		t.Run(fmt.Sprintf("trial %d", trial), func(t *testing.T) {
+			t.Parallel()
+			ledger, name := newTestDynamoEnvLedger(t)
+			ctx := context.Background()
+			now := time.Now().UTC()
+
+			if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossReprovision, now); err != nil {
+				t.Fatalf("create binding: %v", err)
+			}
+			created, _, _ := ledger.Get(ctx, name)
+			if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(time.Minute).Unix(), now); err != nil {
+				t.Fatalf("initial claim: %v", err)
+			}
+			if err := ledger.SetState(ctx, name, envStateRunning, "vm-1", "vm-1.example.com"); err != nil {
+				t.Fatalf("set state running: %v", err)
+			}
+			if err := ledger.MarkLost(ctx, name, "vm-1"); err != nil {
+				t.Fatalf("mark lost: %v", err)
+			}
+			lost, _, err := ledger.Get(ctx, name)
+			if err != nil {
+				t.Fatalf("get after mark lost: %v", err)
+			}
+
+			var wg sync.WaitGroup
+			var firstErr, secondErr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				firstErr = ledger.ClaimForProvision(ctx, name, lost.Version, now.Add(60*time.Second).Unix(), now)
+			}()
+			go func() {
+				defer wg.Done()
+				secondErr = ledger.ClaimForProvision(ctx, name, lost.Version, now.Add(60*time.Second).Unix(), now)
+			}()
+			wg.Wait()
+
+			firstWon := firstErr == nil
+			secondWon := secondErr == nil
+			if firstWon == secondWon {
+				t.Fatalf("firstErr = %v, secondErr = %v: want exactly one nil", firstErr, secondErr)
+			}
+			if !firstWon && !errors.Is(firstErr, errEnvRecordClaimLost) {
+				t.Errorf("firstErr = %v, want errEnvRecordClaimLost", firstErr)
+			}
+			if !secondWon && !errors.Is(secondErr, errEnvRecordClaimLost) {
+				t.Errorf("secondErr = %v, want errEnvRecordClaimLost", secondErr)
+			}
+
+			got, ok, err := ledger.Get(ctx, name)
+			if err != nil {
+				t.Fatalf("get after race: %v", err)
+			}
+			if !ok || got.State != envStateProvisioning {
+				t.Errorf("State = %q (ok=%v), want %q", got.State, ok, envStateProvisioning)
+			}
+		})
+	}
+}
+
+func TestDynamoEnvLedger_TransitionState(t *testing.T) {
+	t.Parallel()
+
+	t.Run("transitions running to suspended (native-suspend reconciliation) and bumps version", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, _ := ledger.Get(ctx, name)
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(time.Minute).Unix(), now); err != nil {
+			t.Fatalf("claim for provision: %v", err)
+		}
+		if err := ledger.SetState(ctx, name, envStateRunning, "vm-1", "vm-1.example.com"); err != nil {
+			t.Fatalf("set state running: %v", err)
+		}
+		running, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+
+		if err := ledger.TransitionState(ctx, name, envStateRunning, envStateSuspended, running.Version, now); err != nil {
+			t.Fatalf("transition running to suspended: %v", err)
+		}
+
+		got, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after transition: %v", err)
+		}
+		if got.State != envStateSuspended {
+			t.Errorf("State = %q, want %q", got.State, envStateSuspended)
+		}
+		if got.Version == running.Version {
+			t.Errorf("Version = %q, want different from before transitioning (%q)", got.Version, running.Version)
+		}
+	})
+
+	t.Run("fails with errEnvRecordClaimLost when the version no longer matches", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		rec, _, _ := ledger.Get(ctx, name)
+
+		err := ledger.TransitionState(ctx, name, envStateProvisioning, envStateRunning, rec.Version+"-mismatch", now)
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost", err)
+		}
+	})
+
+	t.Run("fails with errEnvRecordClaimLost when the record is no longer in fromState", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		rec, _, _ := ledger.Get(ctx, name)
+
+		err := ledger.TransitionState(ctx, name, envStateRunning, envStateSuspended, rec.Version, now)
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost (record is provisioning, not running)", err)
+		}
+	})
+}
+
+func TestDynamoEnvLedger_MarkLost(t *testing.T) {
+	t.Parallel()
+
+	t.Run("transitions to lost, clears MicrovmID/Endpoint, and does not delete the record", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossReprovision, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, _ := ledger.Get(ctx, name)
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(time.Minute).Unix(), now); err != nil {
+			t.Fatalf("claim for provision: %v", err)
+		}
+		if err := ledger.SetState(ctx, name, envStateRunning, "vm-1", "vm-1.example.com"); err != nil {
+			t.Fatalf("set state running: %v", err)
+		}
+		before, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get before mark lost: %v", err)
+		}
+
+		if err := ledger.MarkLost(ctx, name, "vm-1"); err != nil {
+			t.Fatalf("mark lost: %v", err)
+		}
+
+		got, ok, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after mark lost: %v", err)
+		}
+		if !ok {
+			t.Fatal("get after mark lost: ok = false, want true (the environment name persists through the loss of its microvm)")
+		}
+		if got.State != envStateLost {
+			t.Errorf("State = %q, want %q", got.State, envStateLost)
+		}
+		if got.MicrovmID != "" {
+			t.Errorf("MicrovmID = %q, want empty", got.MicrovmID)
+		}
+		if got.Endpoint != "" {
+			t.Errorf("Endpoint = %q, want empty", got.Endpoint)
+		}
+		if got.OnVMLoss != OnVMLossReprovision {
+			t.Errorf("OnVMLoss = %q, want %q (preserved)", got.OnVMLoss, OnVMLossReprovision)
+		}
+		if got.Version == before.Version {
+			t.Errorf("Version = %q, want different from before marking lost (%q)", got.Version, before.Version)
+		}
+	})
+
+	t.Run("fails with errEnvRecordClaimLost when the microvm id no longer matches (a concurrent reprovision already replaced it)", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, _ := ledger.Get(ctx, name)
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(time.Minute).Unix(), now); err != nil {
+			t.Fatalf("claim for provision: %v", err)
+		}
+		if err := ledger.SetState(ctx, name, envStateRunning, "vm-1", "vm-1.example.com"); err != nil {
+			t.Fatalf("set state running: %v", err)
+		}
+
+		err := ledger.MarkLost(ctx, name, "vm-stale-id")
+		if !errors.Is(err, errEnvRecordClaimLost) {
+			t.Fatalf("err = %v, want errEnvRecordClaimLost", err)
+		}
+		got, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after failed mark lost: %v", err)
+		}
+		if got.State != envStateRunning {
+			t.Errorf("State = %q, want %q (unchanged, record survives a lost claim)", got.State, envStateRunning)
+		}
+	})
+
+	t.Run("clears a still-pending TransitionDeadline back to 0", func(t *testing.T) {
+		t.Parallel()
+		ledger, name := newTestDynamoEnvLedger(t)
+		ctx := context.Background()
+		now := time.Now().UTC()
+
+		if err := ledger.CreateBinding(ctx, name, testLaunchSpec, OnVMLossGone, now); err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		created, _, _ := ledger.Get(ctx, name)
+		if err := ledger.ClaimForProvision(ctx, name, created.Version, now.Add(time.Minute).Unix(), now); err != nil {
+			t.Fatalf("claim for provision: %v", err)
+		}
+		if err := ledger.SetState(ctx, name, envStateProvisioning, "vm-1", ""); err != nil {
+			t.Fatalf("set state (record microvm id): %v", err)
+		}
+		claimed, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after claim: %v", err)
+		}
+		if claimed.TransitionDeadline == 0 {
+			t.Fatal("TransitionDeadline = 0 after claim, want nonzero (test setup invariant)")
+		}
+
+		if err := ledger.MarkLost(ctx, name, "vm-1"); err != nil {
+			t.Fatalf("mark lost: %v", err)
+		}
+
+		got, _, err := ledger.Get(ctx, name)
+		if err != nil {
+			t.Fatalf("get after mark lost: %v", err)
+		}
+		if got.TransitionDeadline != 0 {
+			t.Errorf("TransitionDeadline = %d, want 0 (cleared by mark lost)", got.TransitionDeadline)
+		}
+	})
 }
 
 func TestEnsureTable(t *testing.T) {

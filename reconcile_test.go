@@ -13,14 +13,14 @@ import (
 func TestReconcileScheduler_round(t *testing.T) {
 	t.Parallel()
 
-	t.Run("wins the lease: runs once per scanned record, deriving ImageName from each record's arn", func(t *testing.T) {
+	t.Run("wins the lease: runs once per scanned record, using each record's name", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
-		ledger := NewMockvmLedger(ctrl)
+		ledger := NewMockenvLedger(ctrl)
 		ledger.EXPECT().ClaimTick(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
-		ledger.EXPECT().ScanAll(gomock.Any()).Return([]vmRecord{
-			{PK: imagePK("arn:aws:lambda:us-east-1:123456789012:microvm-image:api"), SK: vmSK("vm-1")},
-			{PK: imagePK("arn:aws:lambda:us-east-1:123456789012:microvm-image:api"), SK: vmSK("vm-2")},
+		ledger.EXPECT().ScanAll(gomock.Any()).Return([]envRecord{
+			{PK: envPK("vm-1"), SK: envSK},
+			{PK: envPK("vm-2"), SK: envSK},
 		}, nil)
 
 		var mu sync.Mutex
@@ -32,8 +32,7 @@ func TestReconcileScheduler_round(t *testing.T) {
 			return false, nil
 		}
 
-		s := newReconcileScheduler(context.Background(), ledger, time.Hour, run)
-		defer s.StopAll()
+		s := &reconcileScheduler{ledger: ledger, interval: time.Hour, run: run, ownerID: "test-owner"}
 		s.round(context.Background())
 
 		mu.Lock()
@@ -43,54 +42,31 @@ func TestReconcileScheduler_round(t *testing.T) {
 			t.Fatalf("got %d ticks, want %d: %v", len(got), len(want), got)
 		}
 		for _, tick := range got {
-			if tick.ImageName != "api" {
-				t.Errorf("tick.ImageName = %q, want %q", tick.ImageName, "api")
+			if !want[tick.Name] {
+				t.Errorf("unexpected tick.Name = %q", tick.Name)
 			}
-			if !want[tick.MicrovmID] {
-				t.Errorf("unexpected tick.MicrovmID = %q", tick.MicrovmID)
-			}
-			delete(want, tick.MicrovmID)
+			delete(want, tick.Name)
 		}
 	})
 
 	t.Run("claims the lease with a ttl of interval plus the clock-skew margin", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
-		ledger := NewMockvmLedger(ctrl)
+		ledger := NewMockenvLedger(ctrl)
 		const interval = 20 * time.Second
 		ledger.EXPECT().ClaimTick(gomock.Any(), gomock.Any(), gomock.Any(), interval+reconcileTickLeaseMargin).Return(false, nil)
 
-		s := newReconcileScheduler(context.Background(), ledger, interval, func(context.Context, probeTick) (bool, error) {
+		s := &reconcileScheduler{ledger: ledger, interval: interval, run: func(context.Context, probeTick) (bool, error) {
 			t.Fatal("run must not be called when the round loses the lease claim")
 			return false, nil
-		})
-		defer s.StopAll()
-		s.round(context.Background())
-	})
-
-	t.Run("a record whose arn can't be parsed into an image name is skipped, not passed to run", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		ledger := NewMockvmLedger(ctrl)
-		ledger.EXPECT().ClaimTick(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
-		ledger.EXPECT().ScanAll(gomock.Any()).Return([]vmRecord{
-			{PK: imagePK("not-an-arn"), SK: vmSK("vm-1")},
-		}, nil)
-
-		run := func(context.Context, probeTick) (bool, error) {
-			t.Fatal("run must not be called for a record with an unparseable arn")
-			return false, nil
-		}
-
-		s := newReconcileScheduler(context.Background(), ledger, time.Hour, run)
-		defer s.StopAll()
+		}, ownerID: "test-owner"}
 		s.round(context.Background())
 	})
 
 	t.Run("loses the lease: neither ScanAll nor run is called", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
-		ledger := NewMockvmLedger(ctrl)
+		ledger := NewMockenvLedger(ctrl)
 		ledger.EXPECT().ClaimTick(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil)
 
 		run := func(context.Context, probeTick) (bool, error) {
@@ -98,15 +74,14 @@ func TestReconcileScheduler_round(t *testing.T) {
 			return false, nil
 		}
 
-		s := newReconcileScheduler(context.Background(), ledger, time.Hour, run)
-		defer s.StopAll()
+		s := &reconcileScheduler{ledger: ledger, interval: time.Hour, run: run, ownerID: "test-owner"}
 		s.round(context.Background())
 	})
 
 	t.Run("ClaimTick error: neither ScanAll nor run is called", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
-		ledger := NewMockvmLedger(ctrl)
+		ledger := NewMockenvLedger(ctrl)
 		ledger.EXPECT().ClaimTick(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, errors.New("boom"))
 
 		run := func(context.Context, probeTick) (bool, error) {
@@ -114,15 +89,14 @@ func TestReconcileScheduler_round(t *testing.T) {
 			return false, nil
 		}
 
-		s := newReconcileScheduler(context.Background(), ledger, time.Hour, run)
-		defer s.StopAll()
+		s := &reconcileScheduler{ledger: ledger, interval: time.Hour, run: run, ownerID: "test-owner"}
 		s.round(context.Background())
 	})
 
 	t.Run("ScanAll error: run is not called", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
-		ledger := NewMockvmLedger(ctrl)
+		ledger := NewMockenvLedger(ctrl)
 		ledger.EXPECT().ClaimTick(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
 		ledger.EXPECT().ScanAll(gomock.Any()).Return(nil, errors.New("boom"))
 
@@ -131,19 +105,18 @@ func TestReconcileScheduler_round(t *testing.T) {
 			return false, nil
 		}
 
-		s := newReconcileScheduler(context.Background(), ledger, time.Hour, run)
-		defer s.StopAll()
+		s := &reconcileScheduler{ledger: ledger, interval: time.Hour, run: run, ownerID: "test-owner"}
 		s.round(context.Background())
 	})
 
 	t.Run("a failing run for one record doesn't stop the others in the same round", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
-		ledger := NewMockvmLedger(ctrl)
+		ledger := NewMockenvLedger(ctrl)
 		ledger.EXPECT().ClaimTick(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
-		ledger.EXPECT().ScanAll(gomock.Any()).Return([]vmRecord{
-			{PK: imagePK("arn:aws:lambda:us-east-1:123456789012:microvm-image:api"), SK: vmSK("vm-fails")},
-			{PK: imagePK("arn:aws:lambda:us-east-1:123456789012:microvm-image:api"), SK: vmSK("vm-ok")},
+		ledger.EXPECT().ScanAll(gomock.Any()).Return([]envRecord{
+			{PK: envPK("vm-fails"), SK: envSK},
+			{PK: envPK("vm-ok"), SK: envSK},
 		}, nil)
 
 		var mu sync.Mutex
@@ -151,15 +124,14 @@ func TestReconcileScheduler_round(t *testing.T) {
 		run := func(_ context.Context, tick probeTick) (bool, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			called[tick.MicrovmID] = true
-			if tick.MicrovmID == "vm-fails" {
+			called[tick.Name] = true
+			if tick.Name == "vm-fails" {
 				return false, errors.New("boom")
 			}
 			return false, nil
 		}
 
-		s := newReconcileScheduler(context.Background(), ledger, time.Hour, run)
-		defer s.StopAll()
+		s := &reconcileScheduler{ledger: ledger, interval: time.Hour, run: run, ownerID: "test-owner"}
 		s.round(context.Background())
 
 		mu.Lock()
@@ -176,12 +148,11 @@ func TestReconcileScheduler_StartStop(t *testing.T) {
 	t.Run("Start and Stop are no-ops that never touch the ledger", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
-		ledger := NewMockvmLedger(ctrl)
+		ledger := NewMockenvLedger(ctrl)
 
-		s := newReconcileScheduler(context.Background(), ledger, time.Hour, func(context.Context, probeTick) (bool, error) { return false, nil })
-		defer s.StopAll()
+		s := &reconcileScheduler{ledger: ledger, interval: time.Hour, run: func(context.Context, probeTick) (bool, error) { return false, nil }, ownerID: "test-owner"}
 
-		if err := s.Start(context.Background(), "api", "vm-1"); err != nil {
+		if err := s.Start(context.Background(), "vm-1"); err != nil {
 			t.Errorf("Start: unexpected error: %v", err)
 		}
 		if err := s.Stop(context.Background(), "vm-1"); err != nil {
@@ -196,7 +167,7 @@ func TestReconcileScheduler_loop(t *testing.T) {
 	t.Run("StopAll ends the loop: no further rounds run afterward", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
-		ledger := NewMockvmLedger(ctrl)
+		ledger := NewMockenvLedger(ctrl)
 
 		var mu sync.Mutex
 		claims := 0
@@ -231,6 +202,29 @@ func TestReconcileScheduler_loop(t *testing.T) {
 		defer mu.Unlock()
 		if claims != countAtStop {
 			t.Errorf("claim count grew after StopAll: %d -> %d", countAtStop, claims)
+		}
+	})
+
+	t.Run("runs a round immediately, without waiting for the first tick", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ledger := NewMockenvLedger(ctrl)
+
+		claimed := make(chan struct{})
+		ledger.EXPECT().ClaimTick(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, string, time.Time, time.Duration) (bool, error) {
+				close(claimed)
+				return false, nil
+			},
+		).AnyTimes()
+
+		s := newReconcileScheduler(context.Background(), ledger, time.Hour, func(context.Context, probeTick) (bool, error) { return false, nil })
+		defer s.StopAll()
+
+		select {
+		case <-claimed:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for the immediate round; interval is 1h so only an immediate round could have claimed")
 		}
 	})
 }
