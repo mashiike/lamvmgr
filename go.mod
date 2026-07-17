@@ -17,7 +17,7 @@ require (
 	github.com/guregu/dynamo/v2 v2.6.0
 	github.com/oklog/ulid/v2 v2.1.1
 	go.uber.org/mock v0.6.0
-	golang.org/x/sync v0.20.0
+	golang.org/x/sync v0.22.0
 )
 
 require (
